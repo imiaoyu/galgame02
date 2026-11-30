@@ -474,6 +474,11 @@ void PlayerApp::update(float dt) {
     // 跟随、掉帧不会多走（dt 已 clamp），且与帧率/播放历史无关（消除读档漂移）。
     // 读档/新开局把它复位为 0（见 load_slot / new_game），从该节点确定性重放。
     snow_time_ += std::min(dt, 0.1f);
+    // ★ rain_time_ 与 snow_time_ 同源（演出确定性时钟）：同步推进、同冻结守卫、同复位。
+    //   修复此前 bug：rain_time_ 只在 draw_rain() 被读取却从没被推进 → 恒为 0，导致
+    //   evaluate_rain 在 t=0 时大部分雨滴被 start_delay 门控挡住、几乎不画（真机像素 diff
+    //   有雨 vs 无雨只差 8 像素）。与雪同一处推进，保证两套天气演出时钟一致。
+    rain_time_ += std::min(dt, 0.1f);
 
     stage_.update(dt);
     game::mark_stage_line(*runner_, read_marks_, &marked_serial_);
