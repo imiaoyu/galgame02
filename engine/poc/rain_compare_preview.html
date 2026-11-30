@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>下雨改进 · Ren'Py SnowBlossom 方式（gaussian + border + start 错开）</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; margin-bottom: 12px; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>下雨改进 · Ren'Py SnowBlossom 方式（gaussian + border + start 错开）</h1>
+  <p class="sub">左=旧（均匀分布，雨幕全宽均匀），右=新（gaussian，雨幕中间密、两侧渐疏 + 风斜）。</p>
+  <img src="rain_compare_steady.png" alt="稳态 t=3.0 对比">
+  <p class="note">
+    <b>稳态 t=3.0</b>：右=new SnowBlossom（gaussian 起始 x，中间密两侧疏 + 风斜）——肉眼可见雨幕中心更浓、边缘疏，不再规则均匀。<br>
+    <b>border 缓冲</b>：kRainBorder=40px，落底后继续飞一段 border 才回顶，消除"落底瞬间弹回顶部"的突兀感。<br>
+    <b>start 错开</b>：雨丝错落出现，不再齐发。<br>
+    确定性自检 IDENTICAL (pass)（同 t 两遍逐字段一致）。全部 f(t,seed) 纯函数、无跨帧累积状态。
+  </p>
+</body>
+</html>

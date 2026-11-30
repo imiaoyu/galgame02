@@ -60,6 +60,22 @@ inline constexpr std::uint32_t kSeed    = 20261130u; // 与 PoC 同种子
 inline constexpr float kWindSpeed = 10.0f;
 
 // ---------------------------------------------------------------------------
+// ★ SnowBlossom 借鉴 2/3：border 屏幕边框缓冲（像素，设计空间）。
+//   Ren'Py SnowBlossom 里粒子飞出屏幕后**继续飞一段 border 才回收**，避免「落底瞬间
+//   弹回顶部」的突兀感。这里把竖直循环的周期从 height 扩到 (height + 2*border)：
+//   粒子在 y ∈ [-border, height+border] 区间循环，只有真正越过 +border 才回顶。
+//   配合下方生命周期淡入淡出（fade 带），出入屏都在屏幕外完成 → 看不见弹跳。
+// ---------------------------------------------------------------------------
+inline constexpr float kBorder = 40.0f;
+
+// ★ SnowBlossom 借鉴 3/3：start 错开生成（秒）。
+//   Ren'Py SnowBlossom 用 starts 数组把粒子**错开延迟**激活，避免开局所有雪同时出现
+//   的「波浪」效应。这里给每个粒子一个 [0, kStartSpread) 的确定性 start_delay，
+//   evaluate 在 t < start_delay 时让该粒子 alpha=0（还没出现）。仍是 f(t, seed)。
+// ---------------------------------------------------------------------------
+inline constexpr float kStartSpread = 2.0f;
+
+// ---------------------------------------------------------------------------
 // ★ 程序化分形雪花：归一化几何规格（本模型给出，两个渲染层共用同一份）。
 //
 // 「形状」= 六瓣辐射结构：中心芯 + 6 条主辐射枝 + 每枝 2 段侧分叉。为了让实机
@@ -112,6 +128,9 @@ struct Particle {
     float shape_ay = 1.0f;        // 椭圆半短轴比（相对 size）
     float wob    = 0.0f;          // 形状不规则度（半径脉动幅度，0~0.22）
     SnowflakeShape flake;         // ★ 分形雪花几何（seed 派生，每片形状不同）
+    // —— SnowBlossom 借鉴：错开生成延迟（秒，[0, kStartSpread)，由哈希派生，确定性）——
+    //   t < start_delay 时该粒子尚未出现（evaluate 里 alpha=0），避免开局同时涌出。
+    float start_delay = 0.0f;
 };
 
 // 单个粒子在时间 t 的屏幕位置 + 渲染所需的大小/形状/透明度（设计空间坐标）。
@@ -136,6 +155,31 @@ inline float hash01(std::uint32_t h) {
 // 把哈希映射到 [lo,hi)
 inline float hash_range(std::uint32_t h, float lo, float hi) {
     return lo + (hi - lo) * hash01(h);
+}
+
+// ---------------------------------------------------------------------------
+// ★ SnowBlossom 借鉴 1/3：gaussian（正态）分布。
+//   Ren'Py SnowBlossom 用 random.gauss 让粒子起始 x「中间密、边缘疏」，比均匀分布
+//   更自然（真实雪不会在屏幕左右边缘和正中一样密）。这里用**确定性 Box-Muller**：
+//   从粒子索引哈希拆两个 [0,1) 均匀数 → 一对正态 N(0,1) → 线性变换到 [a,b]。
+//   不用 std::normal_distribution / 不抽 rng：一是跨平台实现各异（离线 PoC 与实机
+//   可能不同 libstdc++/MSVC，normal_distribution 序列不保证一致），二是避免打乱
+//   make_particles 前段的 rng 抽取顺序（保证前段参数与旧版逐行相同）。
+//   返回值 clamp 到 [a,b]，避免高斯尾巴落到屏幕外。
+// ---------------------------------------------------------------------------
+inline float gaussian_hash(std::uint32_t h, float a, float b) {
+    // 两路独立均匀数（[0,1)，排除 0 以防 log(0)）
+    float u1 = hash01(h);
+    float u2 = hash01(h ^ 0x9E3779B9u);           // 黄金比例异或打散，与 u1 独立
+    if (u1 < 1e-6f) u1 = 1e-6f;
+    // Box-Muller：取一对里的第一个正态样本
+    const float g = std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853f * u2);
+    const float mu    = 0.5f * (a + b);
+    const float sigma = (b - a) / 6.0f;           // ±3σ 覆盖 [a,b]，中间密边缘疏
+    float v = mu + sigma * g;
+    if (v < a) v = a;
+    if (v > b) v = b;
+    return v;
 }
 
 // 由粒子索引确定性哈希派生一片雪的雪花几何（不抽 rng、不干扰前段流）。
@@ -189,7 +233,10 @@ inline std::vector<Particle> make_particles() {
         for (int k = 0; k < kPerLayer; ++k, ++i) {
             Particle& p = out[i];
             p.layer = L;
-            p.x0 = u(0.0f, kDesignWidth);
+            // ★ SnowBlossom 借鉴 1/3：起始 x 用 gaussian（中间密、边缘疏），取代均匀。
+            //   用 gaussian_hash（由索引哈希派生，确定性、不抽 rng、不干扰下方 rng 流），
+            //   故除了 x0 的分布形状，其余前段参数与旧版逐行相同。
+            p.x0 = gaussian_hash(hash_index(i) ^ 0x51ED270Bu, 0.0f, kDesignWidth);
             p.y0 = u(0.0f, kDesignHeight);
             // 近大远小 / 近快远慢：按层给不同区间
             switch (L) {
@@ -228,6 +275,9 @@ inline std::vector<Particle> make_particles() {
             p.shape_ay  = hash_range(h >> 13, 0.74f, 1.00f);           // 椭圆压扁
             p.wob       = hash_range(h >> 19, 0.06f, 0.22f);           // 不规则脉动
             p.flake     = make_snowflake_shape(h);                     // ★ 分形雪花几何
+            // ★ SnowBlossom 借鉴 3/3：错开生成延迟 [0, kStartSpread)，由索引哈希派生。
+            //   确定性：同索引恒得同延迟 → 同 t 可复现（仍是 f(t, seed)）。
+            p.start_delay = kStartSpread * hash01(h >> 27);
         }
     }
     return out;
@@ -239,20 +289,38 @@ inline const std::vector<Particle>& particles() {
     return ps;
 }
 
+// ★ SnowBlossom 借鉴 3/3：start 错开生成的可见性判定（纯函数，供渲染/校验复用）。
+//   t < start_delay 表示这片雪还没「出生」；与 alpha=0 区分开——后者还可能是 border
+//   区（屏幕外）或淡入淡出带导致的，不代表未生成。
+inline bool is_started(const Particle& p, float t) {
+    return t >= p.start_delay;
+}
+
 // ★ 核心：位置是时间 t 的解析函数，无任何跨帧累积状态。
 //   size / alpha 也随 t 轻微脉动（形状不规则 + 生命周期淡入），仍是 t 的纯函数。
 inline ScreenPos evaluate(const Particle& p, float t) {
     ScreenPos s;
-    // 循环下落
-    s.y = std::fmod(p.y0 + p.speed * t, kDesignHeight);
-    if (s.y < 0.0f) s.y += kDesignHeight;
+    // ★ SnowBlossom 借鉴 3/3：错开生成。t < start_delay 时该粒子还没出现 → alpha=0。
+    //   纯函数门控（不推进任何状态），t 定下来结果就定下来。
+    if (t < p.start_delay) {
+        s.alpha = 0.0f;
+        return s;   // 其余字段保持默认（渲染层 alpha=0 不会画出来）
+    }
+    const float tt = t - p.start_delay;   // 每片雪用自己的「出生后时长」，相位自然错开
+
+    // ★ SnowBlossom 借鉴 2/3：border 边框缓冲的循环下落。
+    //   竖直周期扩到 (kDesignHeight + 2*kBorder)：粒子在 y ∈ [-border, height+border]
+    //   区间循环，越过 +border 才回顶（而不是落底瞬间弹回），出入屏在屏幕外完成。
+    const float period = kDesignHeight + 2.0f * kBorder;
+    s.y = std::fmod(p.y0 + p.speed * tt, period) - kBorder;
+    if (s.y < -kBorder) s.y += period;
 
     // 水平：整体风向 + 主摆动 + 二次慢摆 + 阵风/湍流（多频率叠加，不再是单一 sin）
-    const float ph1 = t * p.freq  + p.phase;
-    const float ph2 = t * p.freq2 + p.phase2;
-    const float ph3 = t * (p.freq * 1.73f + 0.31f) + p.phase2 * 1.7f; // 阵风高频
-    const float ph4 = t * (p.freq2 * 2.11f + 0.13f) + p.phase;        // 湍流低频
-    float x = p.x0 + kWindSpeed * t
+    const float ph1 = tt * p.freq  + p.phase;
+    const float ph2 = tt * p.freq2 + p.phase2;
+    const float ph3 = tt * (p.freq * 1.73f + 0.31f) + p.phase2 * 1.7f; // 阵风高频
+    const float ph4 = tt * (p.freq2 * 2.11f + 0.13f) + p.phase;        // 湍流低频
+    float x = p.x0 + kWindSpeed * tt
             + p.drift  * std::sin(ph1)
             + p.drift2 * std::sin(ph2)
             + p.gust   * (std::sin(ph3) + 0.5f * std::sin(ph4));
@@ -261,20 +329,26 @@ inline ScreenPos evaluate(const Particle& p, float t) {
     s.x = x;
 
     // 大小：基准 × size_mod × 形状脉动（rot 随时间缓慢自转，形状不僵直）
-    const float pulse = 1.0f + p.wob * std::sin(t * (p.freq * 0.9f + 0.4f) + p.phase2);
+    const float pulse = 1.0f + p.wob * std::sin(tt * (p.freq * 0.9f + 0.4f) + p.phase2);
     s.size = p.size * p.size_mod * pulse;
     // 椭圆两半轴：ax 随脉动轻微变化，ay 用反向脉动，制造不规则非圆轮廓
     s.shape_ax = p.shape_ax * pulse;
     s.shape_ay = p.shape_ay * (2.0f - pulse); // ax 变大时 ay 变小，面积近似守恒
-    s.rot = p.phase + t * (p.freq2 * 0.4f);   // 确定性慢自转
+    s.rot = p.phase + tt * (p.freq2 * 0.4f);   // 确定性慢自转
 
-    // 透明度：基准 × 微呼吸 × 生命周期淡入（出生/循环回顶时略淡，避免底部突兀弹回）
-    float a = p.alpha * (1.0f + 0.08f * std::sin(t * (p.freq + 0.7f) + p.phase));
+    // 透明度：基准 × 微呼吸 × 生命周期淡入淡出。
+    //   淡入带在屏幕内的顶部 [0, fade)、淡出带在底部 (height-fade, height]；border 区
+    //   （屏幕外）不额外处理——粒子在屏幕外完成出生/回收，屏内始终可见，不再突兀弹回。
+    float a = p.alpha * (1.0f + 0.08f * std::sin(tt * (p.freq + 0.7f) + p.phase));
     const float fade = 28.0f; // 顶部/底部淡入淡出带（设计空间像素）
     float life = 1.0f;
-    if (s.y < fade)        life = s.y / fade;                        // 出生淡入
-    else if (s.y > kDesignHeight - fade)                               // 落底淡出
+    if (s.y < 0.0f || s.y > kDesignHeight) {
+        life = 0.0f;   // border 区（屏幕外）：完全透明，出入屏在屏外完成，看不见弹跳
+    } else if (s.y < fade) {                                            // 出生淡入
+        life = s.y / fade;
+    } else if (s.y > kDesignHeight - fade) {                            // 落底淡出
         life = (kDesignHeight - s.y) / fade;
+    }
     a *= life;
     if (a < 0.0f) a = 0.0f;
     if (a > 1.0f) a = 1.0f;

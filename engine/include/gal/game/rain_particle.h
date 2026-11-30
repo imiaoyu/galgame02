@@ -23,8 +23,9 @@
 
 #include <cmath>
 #include <cstdint>
-#include <random>
 #include <vector>
+
+#include "gal/game/rain_model.h"   // 雨的确定性核心模型（SnowBlossom 改进）
 
 namespace gal::game {
 
@@ -36,41 +37,21 @@ public:
     static constexpr float kDesignWidth  = 640.0f;   // 设计空间（16:9，与雪一致）
     static constexpr float kDesignHeight = 360.0f;
 
-    struct Raindrop {
-        float x0 = 0.0f, y0 = 0.0f;   // 初始位置（设计空间像素）
-        float speed = 0.0f;           // 下落速度（像素/秒，远快于雪）
-        float length = 0.0f;          // 雨丝长度（设计空间像素，沿速度方向）
-        float wind = 0.0f;            // 风倾斜（雨丝水平偏移/竖直下落）
-        float alpha = 0.0f;           // 基准不透明度 0..1
-        int   layer = 0;              // 0=远 1=中 2=近
-    };
+    // Raindrop / 静态参数表 / 位置&可见性（evaluate_rain）全部来自
+    // gal::game::rain_model（零依赖核心头）——这里不再各自维护一份，避免两处数学漂移。
+    // SnowBlossom 改进（gaussian 分布 / border 缓冲 / start 错开生成）落在 rain_model.h。
+    using Raindrop = rain_model::Raindrop;   // 保留旧名字的可读性别名
 
-    // 单滴雨在时间 t 的位置（设计空间坐标）：确定性 f(t, seed) 纯函数。
-    // y 循环下落（落底回顶），x 随风向倾斜（风越大越斜）。
-    struct ScreenPos {
-        float x = 0.0f, y = 0.0f;
-    };
-
-    // 用固定种子派生静态参数（和雪共用 kSeed ^ 常数，避免和雪完全同步；
-    // 雨的区间不同：快、细、密）。
-    static const std::vector<Raindrop>& raindrops() {
-        static const std::vector<Raindrop> rs = make_raindrops();
-        return rs;
-    }
-
-    // 逐滴雨回调（设计空间坐标）：遍历顺序远→近，与雪一致。
+    // 逐滴雨回调（设计空间坐标）：遍历顺序与 rain_model::raindrops() 一致
+    // （SnowBlossom：按 start_delay 升序）。t < start_delay 的雨滴尚未出现，跳过。
+    // 位置/可见性全部来自 rain_model::evaluate_rain（border 缓冲 + start 错开 + 风斜）。
     template <typename Fn>
     static void each_raindrop(float time_sec, float wind, Fn&& emit) {
-        const std::vector<Raindrop>& rs = raindrops();
-        for (const Raindrop& r : rs) {
-            // 循环下落（落底回顶）
-            float y = std::fmod(r.y0 + r.speed * time_sec, kDesignHeight);
-            if (y < 0.0f) y += kDesignHeight;
-            // 沿风向倾斜：x 随 y 的下落量偏移 wind 比例（风越大越斜）
-            const float fall = y - r.y0;
-            float x = r.x0 + wind * fall;
-            x = std::fmod(x, kDesignWidth);
-            if (x < 0.0f) x += kDesignWidth;
+        for (const rain_model::Raindrop& r : raindrops()) {
+            float x = 0.0f, y = 0.0f;
+            bool visible = false;
+            rain_model::evaluate_rain(r, time_sec, wind, x, y, visible);
+            if (!visible) continue;
             emit(x, y, r);
         }
     }
@@ -91,15 +72,12 @@ public:
         const float sx = stage_w / kDesignWidth;
         const float sy = stage_h / kDesignHeight;
 
-        for (const Raindrop& r : raindrops()) {
-            // 循环下落（落底回顶）
-            float y = std::fmod(r.y0 + r.speed * time_sec, kDesignHeight);
-            if (y < 0.0f) y += kDesignHeight;
-            // 沿风向倾斜：x 随 y 的下落量偏移 wind 比例（风越大越斜）
-            const float fall = y - r.y0;
-            float x = r.x0 + wind * fall;
-            x = std::fmod(x, kDesignWidth);
-            if (x < 0.0f) x += kDesignWidth;
+        for (const rain_model::Raindrop& r : raindrops()) {
+            // 位置/可见性来自 rain_model（border 缓冲 + start 错开 + 风斜）
+            float x = 0.0f, y = 0.0f;
+            bool visible = false;
+            rain_model::evaluate_rain(r, time_sec, wind, x, y, visible);
+            if (!visible) continue;
 
             // 设计空间 → 舞台像素
             const float px = stage_min.x + x * sx;
@@ -117,43 +95,10 @@ public:
     }
 
 private:
-    // 用固定种子派生静态参数（和雪共用 kSeed ^ 常数，避免和雪完全同步；
-    // 雨的区间不同：快、细、密）。
-    static std::vector<Raindrop> make_raindrops() {
-        std::mt19937 rng(20261130u ^ 0x59595959u);  // 不同种子，避免和雪完全同步
-        auto u = [&](float lo, float hi) {
-            return std::uniform_real_distribution<float>(lo, hi)(rng);
-        };
-        std::vector<Raindrop> out(kNumParticles);
-        int i = 0;
-        for (int L = 0; L < kNumLayers; ++L) {
-            for (int k = 0; k < kPerLayer; ++k, ++i) {
-                Raindrop& r = out[i];
-                r.layer = L;
-                r.x0 = u(0.0f, kDesignWidth);
-                r.y0 = u(0.0f, kDesignHeight);
-                // 雨速远快于雪（真实雨速 ~9m/s vs 雪 ~1m/s）
-                switch (L) {
-                    case 0:  // 远景：细、慢、淡
-                        r.speed = u(600.0f, 900.0f);
-                        r.length = u(18.0f, 28.0f);
-                        r.alpha = u(0.25f, 0.40f);
-                        break;
-                    case 1:  // 中景
-                        r.speed = u(900.0f, 1300.0f);
-                        r.length = u(28.0f, 40.0f);
-                        r.alpha = u(0.40f, 0.60f);
-                        break;
-                    default:  // 近景：长、快、实
-                        r.speed = u(1300.0f, 1800.0f);
-                        r.length = u(40.0f, 60.0f);
-                        r.alpha = u(0.55f, 0.80f);
-                        break;
-                }
-                r.wind = u(0.05f, 0.20f);  // 风倾斜（雨丝斜向比例）
-            }
-        }
-        return out;
+    // 静态参数表直接复用零依赖核心模型（SnowBlossom 改进：gaussian 分布 +
+    // border 缓冲 + start 错开生成），与 rain_model.h 保持同一份确定性数学。
+    static const std::vector<rain_model::Raindrop>& raindrops() {
+        return rain_model::raindrops();
     }
 };
 

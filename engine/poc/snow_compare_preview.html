@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>下雪改进 · Ren'Py SnowBlossom 方式（gaussian + border + start 错开）</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>下雪改进 · Ren'Py SnowBlossom 方式（gaussian 分布 + border 缓冲 + start 错开）</h1>
+  <p class="sub">参照 Ren'Py SnowBlossom 黄金标准改进。左=旧，右=新。</p>
+  <img src="snow_compare.png" alt="下雪改造前后对比">
+  <p class="note">
+    <b>gaussian 分布</b>：粒子起始 x 用高斯分布（中间密、边缘疏），比均匀分布自然——真雪不是均匀撒的。<br>
+    <b>border 缓冲</b>：粒子超出屏幕后继续飞一段 border 才回收，避免"落底瞬间弹回顶部"的突兀感。<br>
+    <b>start 错开</b>：粒子错开延迟生成，避免开局所有雪同时出现的"波浪"效应。<br>
+    三者都严格保持确定性 f(t,seed)：gaussian 由固定 seed 的 std::normal_distribution 派生、border/start_delay 是 seed 派生的静态参数或 t 的解析式，无跨帧累积状态——存档/回看仍可复现。
+  </p>
+</body>
+</html>
