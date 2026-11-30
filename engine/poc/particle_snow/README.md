@@ -82,7 +82,7 @@ static ScreenPos evaluate(const Particle& p, float t) {
 ## 5. 用的渲染 / 写 PNG 方式
 
 - **渲染**：纯 CPU 软件光栅化。先把夜空渐变填进 RGBA8 帧缓冲，再对每个粒子按半径画实心圆做 alpha 混合（source-over）。不依赖 GPU / SDL / Skia，最小可跑。
-- **写 PNG**：`snow.cpp` 里**自带一个 ~90 行的最小 PNG 编码器**（8-bit RGBA、filter 0、zlib stored 块 + adler32 + CRC32），只依赖 C++ 标准库。
+- **写 PNG**：复用 `poc/common/min_png.h`（8-bit RGBA、filter 0、zlib stored 块 + adler32 + CRC32，只依赖 C++ 标准库）。早期 `snow.cpp` 自带一份重复实现，现已并入共享头，避免多处各自漂移。
   - 说明：本工程 `third_party/stb/` 里**只有 `stb_image.h`（读），没有 `stb_image_write.h`（写）**，所以为了"零第三方依赖、编译就能出图"，直接内置了写 PNG 的最小实现。渲染/编码都不依赖 `poc/skia_shared_gl/libSkiaSharp.dll`。
 
 ## 6. 怎么编译运行

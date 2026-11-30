@@ -386,6 +386,7 @@ bool AudioBus::play_crossfade(const std::string& channel, const std::string& fil
             impl_->pending_crossfades.push_back(std::move(req));
         }
         impl_->last_error = "音频设备不可用，静默播放: " + file_path;
+        SDL_Log("%s", impl_->last_error.c_str());
         return false;
     }
 
@@ -397,6 +398,7 @@ bool AudioBus::play_crossfade(const std::string& channel, const std::string& fil
         state.file_path = file_path;
         state.loop = loop;
         impl_->last_error = "资源缺失，静默播放: " + file_path;
+        SDL_Log("%s", impl_->last_error.c_str());
         return false;
     }
 
@@ -408,8 +410,28 @@ bool AudioBus::play_crossfade(const std::string& channel, const std::string& fil
     SDL_AudioSpec wav_spec{};
     Uint8* data = nullptr;
     Uint32 bytes = 0;
-    if (!SDL_LoadWAV(file_path.c_str(), &wav_spec, &data, &bytes)) {
+    // ★ WAV 此前走 SDL_LoadWAV(path.c_str())（窄字符，内部 fopen），中文文件名在 Windows
+    //   直接失败——和纹理当年踩的中文路径坑同类。MP3 早已改为 read_file_bytes（u8path 宽字符
+    //   安全）读内存 + drmp3_init_memory，WAV 漏了。现仿 MP3：read_file_bytes 读内存 +
+    //   SDL_IOFromMem + SDL_LoadWAV_IO，绕开窄字符路径限制。SDL_LoadWAV_IO 传 closeio=true
+    //   由它释放 IOStream；data 仍由 SDL_free 释放（SDL_LoadWAV_IO 分配）。
+    // ★ 同时补 SDL_Log 上报：此前这些失败只写 last_error 而它无人读取，静默吞掉，用户不知
+    //   BGM/音效为何没声音。MP3 路径早有 SDL_Log，WAV 路径漏了，现补齐。
+    std::vector<unsigned char> wav_bytes;
+    if (!gal::util::read_file_bytes(file_path, &wav_bytes) || wav_bytes.empty()) {
+        impl_->last_error = "WAV 读取失败，静默播放: " + file_path;
+        SDL_Log("%s", impl_->last_error.c_str());
+        return false;
+    }
+    SDL_IOStream* wav_io = SDL_IOFromMem(wav_bytes.data(), wav_bytes.size());
+    if (wav_io == nullptr) {
+        impl_->last_error = std::string("WAV 内存流创建失败，静默播放: ") + SDL_GetError();
+        SDL_Log("%s", impl_->last_error.c_str());
+        return false;
+    }
+    if (!SDL_LoadWAV_IO(wav_io, true, &wav_spec, &data, &bytes)) {
         impl_->last_error = std::string("WAV 加载失败，静默播放: ") + SDL_GetError();
+        SDL_Log("%s", impl_->last_error.c_str());
         return false;
     }
 
@@ -507,6 +529,7 @@ void AudioBus::consume(const std::vector<AudioCommand>& commands, const Resource
             const std::string path = resources.resolve(command.resource_id);
             if (path.empty()) {
                 impl_->last_error = "未注册音频资源，静默播放: " + command.resource_id;
+                SDL_Log("%s", impl_->last_error.c_str());
                 break;
             }
             // 约定：bgm 通道携带循环意图；sdl3 无 stream loop API，仅记录状态。

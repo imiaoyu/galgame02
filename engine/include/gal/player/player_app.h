@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -127,6 +128,8 @@ private:
     std::unique_ptr<game::StoryRunner> runner_;
     game::RuntimeStage stage_;
     game::ResourceManager resources_;
+    // 资源加载失败只警告一次的集合（texture_lookup 每帧都会触发，避免刷屏）。
+    std::set<std::string> warned_missing_;
     game::TextureManager textures_;
     game::AudioBus audio_;
     game::SaveSystem saves_;
@@ -174,11 +177,6 @@ private:
     bool rain_enabled_ = false;
     float rain_time_ = 0.0f;
 
-    // 验证用全屏滤镜门控：默认关闭（filter_ 保持舞台默认的极轻微暗角），
-    // 设环境变量 GAL_FILTER=1 时才构造一份「暗角 + 暖色偏 + 背景模糊」的
-    // ScreenFilterSettings 注入舞台，用于在真机游戏画面上确认滤镜生效。
-    // 不设该环境变量时这段完全不执行，默认行为不变。
-    bool filter_enabled_ = false;
     // 验证用冻结门控标记：GAL_FREEZE=1 时把舞台停在第一句，两张对照截图同一场景。
     bool frozen_once_ = false;
 

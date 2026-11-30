@@ -22,85 +22,10 @@
 #include <string>
 #include <functional>
 
-// ---------------------------------------------------------------------------
-// 最小 PNG 写出（8-bit RGBA、filter 0、zlib stored 块 + adler32），零依赖。
-// 复用 poc/transition_poc/transition.cpp 中已验证的编码器写法。
-// ---------------------------------------------------------------------------
-namespace png {
-static uint32_t crc_table[256]; static bool crc_ready = false;
-static void init_crc() {
-    for (uint32_t n = 0; n < 256; ++n) {
-        uint32_t c = n;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        crc_table[n] = c;
-    }
-    crc_ready = true;
-}
-static uint32_t crc32(const uint8_t* d, size_t n) {
-    if (!crc_ready) init_crc();
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = crc_table[(c ^ d[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
-static uint32_t adler32(const uint8_t* d, size_t n) {
-    uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < n; ++i) { a = (a + d[i]) % 65521u; b = (b + a) % 65521u; }
-    return (b << 16) | a;
-}
-static void be32(uint8_t* p, uint32_t v) {
-    p[0]=uint8_t(v>>24); p[1]=uint8_t(v>>16); p[2]=uint8_t(v>>8); p[3]=uint8_t(v);
-}
-static std::vector<uint8_t> zlib_store(const uint8_t* raw, size_t len) {
-    std::vector<uint8_t> out; out.push_back(0x78); out.push_back(0x01);
-    size_t pos = 0;
-    while (pos < len) {
-        size_t chunk = std::min<size_t>(65535, len - pos);
-        bool last = (pos + chunk == len);
-        out.push_back(last ? 1 : 0);
-        out.push_back(uint8_t(chunk & 0xFF));
-        out.push_back(uint8_t((chunk >> 8) & 0xFF));
-        out.push_back(uint8_t(~chunk & 0xFF));
-        out.push_back(uint8_t((~chunk >> 8) & 0xFF));
-        out.insert(out.end(), raw + pos, raw + pos + chunk);
-        pos += chunk;
-    }
-    uint32_t ad = adler32(raw, len); uint8_t ab[4]; be32(ab, ad);
-    out.insert(out.end(), ab, ab + 4);
-    return out;
-}
-static void chunk(std::vector<uint8_t>& png, const char* type,
-                  const uint8_t* data, size_t len) {
-    uint8_t lb[4]; be32(lb, uint32_t(len)); png.insert(png.end(), lb, lb + 4);
-    std::vector<uint8_t> buf(len + 4);
-    std::memcpy(buf.data(), type, 4);
-    if (len) std::memcpy(buf.data() + 4, data, len);
-    png.insert(png.end(), buf.begin(), buf.end());
-    uint32_t c = crc32(buf.data(), buf.size()); uint8_t cb[4]; be32(cb, c);
-    png.insert(png.end(), cb, cb + 4);
-}
-static bool write_png(const std::string& path, int w, int h,
-                      const std::vector<uint8_t>& rgba) {
-    std::vector<uint8_t> raw; raw.reserve(size_t(w * 4 + 1) * h);
-    for (int y = 0; y < h; ++y) {
-        raw.push_back(0);
-        raw.insert(raw.end(), rgba.begin() + size_t(y) * w * 4,
-                   rgba.begin() + size_t(y + 1) * w * 4);
-    }
-    std::vector<uint8_t> z = zlib_store(raw.data(), raw.size());
-    std::vector<uint8_t> png; const uint8_t sig[8]={137,80,78,71,13,10,26,10};
-    png.insert(png.end(), sig, sig + 8);
-    uint8_t ihdr[13]; be32(ihdr+0,uint32_t(w)); be32(ihdr+4,uint32_t(h));
-    ihdr[8]=8; ihdr[9]=6; ihdr[10]=0; ihdr[11]=0; ihdr[12]=0;
-    chunk(png,"IHDR",ihdr,13); chunk(png,"IDAT",z.data(),z.size());
-    chunk(png,"IEND",nullptr,0);
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) { std::fprintf(stderr,"cannot open %s\n",path.c_str()); return false; }
-    size_t wr = std::fwrite(png.data(),1,png.size(),f); std::fclose(f);
-    if (wr != png.size()) { std::fprintf(stderr,"short write %s\n",path.c_str()); return false; }
-    std::printf("wrote %s (%d x %d, %zu bytes)\n", path.c_str(), w, h, png.size());
-    return true;
-}
-} // namespace png
+// 共享最小 PNG 编码器：复用 poc/common/min_png.h（8-bit RGBA、filter 0、
+// zlib stored 块 + adler32 + CRC32，零第三方依赖）。原此处自带一份完全重复的
+// ~90 行实现，属重复造轮子，已改为 include 共享头，消除两处各自漂移的风险。
+#include "common/min_png.h"
 
 // ---------------------------------------------------------------------------
 // 程序化生成两张小图 A/B（64x36）

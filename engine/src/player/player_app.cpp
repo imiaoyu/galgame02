@@ -9,6 +9,7 @@
 #include "gal/game/snow_particle.h"
 #include "gal/game/rain_particle.h"
 #include "gal/game/ui_kit.h"
+#include "gal/util/path_util.h"      // asset_root_for_project: 按工程目录定位 assets/
 
 #include "min_png.h"                 // png::write_png：--screenshot 把 GL framebuffer 存 PNG
 
@@ -57,6 +58,11 @@ bool PlayerApp::initialize(const std::string& project_path) {
     theme_manager_.apply(1.0f);
 
     resources_.register_project(project_);
+    // ★ 资源根与编辑器同一套推导：按工程文件所在目录定位 assets/（asset_root_for_project）。
+    //   此前播放器漏了这步，靠 root_dir_ 默认值 "assets/"（相对 cwd）——从非工程目录启动
+    //   播放器时资源全找不到，背景/立绘退化成占位图形。编辑器有 sync_asset_root()，播放器
+    //   此前没有，是不一致 bug。现共用同一推导，无论从哪个工作目录启动都能定位 assets/。
+    resources_.set_root(gal::util::asset_root_for_project(project_path));
     stage_.set_theme(&theme_);
     // 导出包里作者调好的界面跟着工程走；没有 ui 字段时投影到内置默认布局。
     stage_.set_ui_layout(&project_.ui);
@@ -148,9 +154,24 @@ bool PlayerApp::initialize(const std::string& project_path) {
     });
     stage_.set_texture_lookup([this](const std::string& resource_id) -> game::StageTexture {
         const std::string path = resources_.resolve(resource_id);
-        if (path.empty()) return {};
+        if (path.empty()) {
+            // 资源 id 既不在工程资源表、也不像路径 → 无从加载。每个 id 只警告一次，避免每帧刷屏。
+            if (warned_missing_.insert(resource_id).second) {
+                SDL_Log("[资源缺失] id=\"%s\" 不在工程资源表且不像路径，无从加载（将显示占位图形）",
+                        resource_id.c_str());
+            }
+            return {};
+        }
         const game::TextureInfo* info = textures_.load(path);
-        if (info == nullptr || !info->valid()) return {};
+        if (info == nullptr || !info->valid()) {
+            // 路径解析成功但文件加载失败：最常见的「图片没打进 assets/」失误。打印完整路径，
+            // 让作者一眼看出该把资源放哪 / 为何找不到（中文路径已走宽字符，非路径编码问题）。
+            if (warned_missing_.insert(resource_id).second) {
+                SDL_Log("[资源缺失] id=\"%s\" 路径=\"%s\" 加载失败（文件不存在？将显示占位图形）",
+                        resource_id.c_str(), path.c_str());
+            }
+            return {};
+        }
         return game::StageTexture{info->gl_texture, info->width, info->height};
     });
 
@@ -206,7 +227,6 @@ bool PlayerApp::initialize(const std::string& project_path) {
         fs.blur_radius = 4;
         fs.blur_sigma = 2.0f;
         stage_.set_filter_settings(fs);
-        filter_enabled_ = true;
     }
     return true;
 }
