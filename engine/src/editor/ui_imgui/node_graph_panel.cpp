@@ -56,9 +56,12 @@ ImU32 link_color(const gal::ui::Theme& theme, gal::ir::NodeRefKind kind) {
 }
 
 void dispatch_add_node(gal::ir::Scene* scene, core::AppContext& context, gal::ir::ActionType type,
-                       float editor_x, float editor_y) {
+                       float editor_x, float editor_y,
+                       const std::string& parent_id = std::string()) {
     if (scene == nullptr) return;
     gal::ir::Node node = core::make_node(type, *scene, editor_x, editor_y);
+    // 新节点落在当前画布层级下：顶层建顶层节点，子层建该层的子节点。
+    node.parent_id = parent_id;
     context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(node),
                                                                     &context.selection));
 }
@@ -75,11 +78,12 @@ void dispatch_duplicate_node(gal::ir::Scene& scene, std::size_t index, core::App
 }
 
 // 新增节点菜单：直接遍历 action_meta，新增 ActionType 时这里自动跟上。
+// parent_id 决定新节点落在哪个画布层级（顶层画布传空串，子层传当前父节点 id）。
 void draw_new_node_items(gal::ir::Scene* scene, core::AppContext& context,
-                         float editor_x, float editor_y) {
+                         float editor_x, float editor_y, const std::string& parent_id) {
     for (const gal::ir::ActionMetaEntry& entry : gal::ir::kActionMeta) {
         if (ImGui::MenuItem(entry.label_zh)) {
-            dispatch_add_node(scene, context, entry.type, editor_x, editor_y);
+            dispatch_add_node(scene, context, entry.type, editor_x, editor_y, parent_id);
         }
     }
 }
@@ -125,21 +129,56 @@ gal::ir::Scene* NodeGraphPanel::current_scene(const core::AppContext& context) c
     return core::active_scene(*project_, context);
 }
 
+void NodeGraphPanel::enter_level(const std::string& parent_id) {
+    // 切换画布层级：清掉平移 / 缩放 / 选区 / 拖拽残留，让新层级从居中干净开始。
+    current_parent_id_ = parent_id;
+    pan_x_ = 0.0f;
+    pan_y_ = 0.0f;
+    zoom_ = 1.0f;
+    drag_node_ = -1;
+    drag_group_.clear();
+    marquee_active_ = false;
+    context_node_ = -1;
+    focus_request_ = 0;
+    // 进层级后把视图居中：本层节点数通常很少，居中比沿用旧平移更直观。
+    center_level_request_ = true;
+}
+
 void NodeGraphPanel::add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type) {
     gal::ir::Scene* scene = current_scene(context);
     if (scene == nullptr) return;
     if (canvas_w_ <= 1.0f || canvas_h_ <= 1.0f) {
-        dispatch_add_node(scene, context, type, 0.0f, 0.0f);
+        dispatch_add_node(scene, context, type, 0.0f, 0.0f, current_parent_id_);
         return;
     }
     // 视图中心 -> 世界坐标：screen = origin + (editor + pan) * zoom
     const float editor_x = canvas_w_ * 0.5f / zoom_ - pan_x_ - kNodeWidth * 0.5f;
     const float editor_y = canvas_h_ * 0.5f / zoom_ - pan_y_ - kNodeHeight * 0.5f;
-    dispatch_add_node(scene, context, type, editor_x, editor_y);
+    dispatch_add_node(scene, context, type, editor_x, editor_y, current_parent_id_);
 }
 
 void NodeGraphPanel::draw(core::AppContext& context) {
     gal::ir::Scene* scene = current_scene(context);
+
+    // ---- 当前层级可见节点数：工具栏 / 空画布提示用 ----
+    // 有效父节点沿 parent_id 链向上回溯：父节点暂时不存在（孤立层）或已到顶层时按顶层处理，
+    // 保证父节点被删 / 撤销后其子孙不会凭空消失，而是回落到顶层画布可见。
+    std::size_t visible_count = 0;
+    if (scene != nullptr) {
+        const auto eff_parent = [&](const gal::ir::Node& node) -> std::string {
+            std::string parent = node.parent_id;
+            int guard = 0;
+            while (!parent.empty() && guard++ < 64) {
+                const gal::ir::Node* p = scene->find_node(parent);
+                if (p == nullptr) return std::string();
+                parent = p->parent_id;
+            }
+            return parent;
+        };
+        for (const gal::ir::Node& node : scene->nodes) {
+            if (eff_parent(node) == current_parent_id_) ++visible_count;
+        }
+    }
 
     // ---- 工具条：场景 / 新增 / 缩放 ----
     // 窄窗口自适应：按可用宽度决定是否换行，不写死像素。工具栏是纵向流式布局，
@@ -161,13 +200,55 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         ImGui::TextUnformatted(scene_label);
         line_w += title_w;
 
-        char count_buf[48];
-        std::snprintf(count_buf, sizeof(count_buf), "(%zu 个节点)", scene->nodes.size());
+        char count_buf[64];
+        if (current_parent_id_.empty()) {
+            std::snprintf(count_buf, sizeof(count_buf), "(%zu 个节点)", scene->nodes.size());
+        } else {
+            std::snprintf(count_buf, sizeof(count_buf), "(本层 %zu 个节点)", visible_count);
+        }
         const float count_w = ImGui::CalcTextSize(count_buf).x;
         ensure_fit(count_w);
         ImGui::SameLine();
         ImGui::TextDisabled("%s", count_buf);
         line_w += count_w;
+
+        // 面包屑导航：顶层 / 各级父节点，点击可跳回对应层级。当前层高亮为禁用文本。
+        if (!current_parent_id_.empty()) {
+            const float root_w = ImGui::CalcTextSize("顶层").x;
+            ensure_fit(root_w);
+            ImGui::SameLine();
+            line_w += root_w;
+            if (ImGui::SmallButton("顶层")) {
+                enter_level(std::string());
+            }
+            // 收集从顶层到当前层的父节点 id 链（顶层在最前）。
+            std::vector<std::string> chain;
+            std::string walker = current_parent_id_;
+            int guard = 0;
+            while (!walker.empty() && guard++ < 64) {
+                const gal::ir::Node* p = scene->find_node(walker);
+                if (p == nullptr) break;
+                chain.push_back(p->id);
+                walker = p->parent_id;
+            }
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                const gal::ir::Node* p = scene->find_node(*it);
+                const bool is_current = (*it == current_parent_id_);
+                char crumb[96];
+                const char* label = (p != nullptr && !p->title.empty()) ? p->title.c_str()
+                                                                       : it->c_str();
+                std::snprintf(crumb, sizeof(crumb), "%s%s", ">", label);
+                const float crumb_w = ImGui::CalcTextSize(crumb).x;
+                ensure_fit(crumb_w);
+                ImGui::SameLine();
+                line_w += crumb_w;
+                if (is_current) {
+                    ImGui::TextDisabled("%s", label);
+                } else if (ImGui::SmallButton(crumb)) {
+                    enter_level(*it);
+                }
+            }
+        }
     } else {
         const char* empty_label = "没有可编辑的场景";
         const float empty_w = ImGui::CalcTextSize(empty_label).x;
@@ -186,7 +267,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
 
     if (toolbar_button("+ 新增节点")) ImGui::OpenPopup(kNewNodePopup);
     if (ImGui::BeginPopup(kNewNodePopup)) {
-        draw_new_node_items(scene, context, 0.0f, 0.0f);
+        draw_new_node_items(scene, context, 0.0f, 0.0f, current_parent_id_);
         ImGui::EndPopup();
     }
 
@@ -227,6 +308,51 @@ void NodeGraphPanel::draw(core::AppContext& context) {
     }
     canvas_w_ = avail.x;
     canvas_h_ = avail.y;
+
+    // ---- 进入子层后把本层节点居中：取本层节点的包围盒中心对齐到画布中心 ----
+    if (center_level_request_ && scene != nullptr) {
+        center_level_request_ = false;
+        const ImVec2 view = avail;
+        if (view.x > 1.0f && view.y > 1.0f && visible_count > 0) {
+            float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+            bool first = true;
+            for (const gal::ir::Node& node : scene->nodes) {
+                // 用与 node_rect 相同的判定回溯有效父节点，只统计本层可见节点。
+                std::string parent = node.parent_id;
+                bool on_level = parent == current_parent_id_;
+                int guard = 0;
+                while (!on_level && !parent.empty() && guard++ < 64) {
+                    const gal::ir::Node* p = scene->find_node(parent);
+                    if (p == nullptr) {
+                        parent.clear();
+                        break;
+                    }
+                    parent = p->parent_id;
+                    on_level = parent == current_parent_id_;
+                }
+                if (!on_level) continue;
+                if (first) {
+                    min_x = node.editor_x;
+                    min_y = node.editor_y;
+                    max_x = node.editor_x + kNodeWidth;
+                    max_y = node.editor_y + kNodeHeight;
+                    first = false;
+                } else {
+                    min_x = std::min(min_x, node.editor_x);
+                    min_y = std::min(min_y, node.editor_y);
+                    max_x = std::max(max_x, node.editor_x + kNodeWidth);
+                    max_y = std::max(max_y, node.editor_y + kNodeHeight);
+                }
+            }
+            if (!first) {
+                const float cx = (min_x + max_x) * 0.5f;
+                const float cy = (min_y + max_y) * 0.5f;
+                // screen = origin + (editor + pan) * zoom，把包围盒中心移到画布中心。
+                pan_x_ = view.x * 0.5f / zoom_ - cx;
+                pan_y_ = view.y * 0.5f / zoom_ - cy;
+            }
+        }
+    }
 
     // ---- 多选选中态：把选区 EntityId 解析回 node_id 集合 ----
     // 存储口径仍是 SelectionModel 的 EntityId（下标 + 1），但绘制 / 命中判定一律先换算成
@@ -323,10 +449,10 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                     ImVec2(canvas_min.x + 10.0f, y), hint_color, text);
     };
 
-    const bool has_nodes = scene != nullptr && !scene->nodes.empty();
+    const bool has_nodes = visible_count > 0;
     if (!has_nodes) {
         draw_hint(scene == nullptr ? "未载入场景：节点图为空"
-                                   : "节点图为空：在空白处右键新增节点",
+                                   : "该层级没有节点：在空白处右键新增，或双击节点进入子层",
                   canvas_min.y + 8.0f);
     }
 
@@ -342,10 +468,31 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         return {mn, ImVec2(mn.x + kNodeWidth * zoom_, mn.y + kNodeHeight * zoom_)};
     };
 
+    // ---- 层级画布过滤：只显示"有效父节点 == current_parent_id_"的节点 ----
+    // 有效父节点沿 parent_id 链向上回溯：父节点暂时不存在（孤立层）或已到顶层时按顶层处理，
+    // 保证父节点被删 / 撤销后其子孙不会凭空消失，而是回落到顶层画布可见。
+    const auto node_visible = [&](std::size_t i) -> bool {
+        std::string parent = scene->nodes[i].parent_id;
+        int guard = 0;
+        while (!parent.empty() && guard++ < 64) {
+            const gal::ir::Node* p = scene->find_node(parent);
+            if (p == nullptr) {
+                parent.clear();
+                break;
+            }
+            if (parent == current_parent_id_) return true;
+            parent = p->parent_id;
+        }
+        return parent == current_parent_id_;
+    };
+
     const auto find_target = [&](const std::string& node_id) -> int {
         if (node_id.empty() || scene == nullptr) return -1;
         for (std::size_t j = 0; j < scene->nodes.size(); ++j) {
-            if (scene->nodes[j].id == node_id) return static_cast<int>(j);
+            if (scene->nodes[j].id == node_id) {
+                // 跨层目标按"悬空"处理：本层只画一条短红线 + 问号，提示引用指向了别的层级。
+                return node_visible(j) ? static_cast<int>(j) : -1;
+            }
         }
         return -1;
     };
@@ -359,8 +506,11 @@ void NodeGraphPanel::draw(core::AppContext& context) {
     std::vector<std::vector<gal::editor::ui_imgui::NodeOutPort>> out_slots_cache;
     if (has_nodes) {
         out_slots_cache.reserve(scene->nodes.size());
-        for (const gal::ir::Node& node : scene->nodes) {
-            out_slots_cache.push_back(gal::editor::ui_imgui::out_slots(node));
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            // 非本层的节点不参与画布交互，端口缓存一并留空。
+            out_slots_cache.push_back(node_visible(i)
+                                          ? gal::editor::ui_imgui::out_slots(scene->nodes[i])
+                                          : std::vector<gal::editor::ui_imgui::NodeOutPort>{});
         }
     }
     const auto slot_count = [&](std::size_t i) {
@@ -387,6 +537,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         if (!has_nodes) return {-1, std::size_t{0}, false};
         for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
             const std::size_t idx = static_cast<std::size_t>(i);
+            if (!node_visible(idx)) continue; // 非本层节点不参与端口命中
             for (std::size_t s = 0; s < slot_count(idx); ++s) {
                 const ImVec2 p = out_port_pos(idx, s);
                 const float dx = mouse.x - p.x;
@@ -468,6 +619,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             if (drop_node < 0) {
                 // 没落在端口上：退一步看是否落在某个节点本体上（更容易命中）。
                 for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    if (!node_visible(static_cast<std::size_t>(i))) continue;
                     const auto rect = node_rect(static_cast<std::size_t>(i));
                     if (io.MousePos.x >= rect.first.x && io.MousePos.x <= rect.second.x &&
                         io.MousePos.y >= rect.first.y && io.MousePos.y <= rect.second.y) {
@@ -530,6 +682,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                     // 比"完全包含在框内"更友好，大框扫过边缘节点也不会漏。
                     std::vector<core::EntityId> hits;
                     for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+                        if (!node_visible(i)) continue; // 框选只落在当前层可见节点上
                         const auto rect = node_rect(i);
                         const bool intersect = rect.first.x <= hi.x && rect.second.x >= lo.x &&
                                                 rect.first.y <= hi.y && rect.second.y >= lo.y;
@@ -588,6 +741,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             // 从后往前命中测试，后绘制的节点在上层。
             int hit = -1;
             for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                if (!node_visible(static_cast<std::size_t>(i))) continue;
                 const auto rect = node_rect(static_cast<std::size_t>(i));
                 const ImVec2& mn = rect.first;
                 const ImVec2& mx = rect.second;
@@ -601,6 +755,20 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             if (hit >= 0) {
                 const std::size_t index = static_cast<std::size_t>(hit);
                 const gal::ir::Node& node = scene->nodes[index];
+                // 双击节点本体：进入它的子层（有子节点时才进，避免误双击困在空层）。
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    bool has_child = false;
+                    for (const gal::ir::Node& other : scene->nodes) {
+                        if (other.parent_id == node.id) {
+                            has_child = true;
+                            break;
+                        }
+                    }
+                    if (has_child) {
+                        enter_level(node.id);
+                        return;
+                    }
+                }
                 const bool was_selected = selected_ids.count(node.id) != 0;
                 // Shift / Ctrl + 点击：切换该节点的选中（多选 / 减选）。
                 // 普通点击：未选中才单选（与工程树 / 校验面板 / Inspector 同一口径）；
@@ -671,6 +839,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             if (inside && click_like) {
                 int hit = -1;
                 for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    if (!node_visible(static_cast<std::size_t>(i))) continue;
                     const auto rect = node_rect(static_cast<std::size_t>(i));
                     if (mx >= rect.first.x && mx <= rect.second.x &&
                         my >= rect.first.y && my <= rect.second.y) {
@@ -716,6 +885,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         };
 
         for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            if (!node_visible(i)) continue; // 只画当前层的出边
             const gal::ir::Node& node = scene->nodes[i];
             const std::vector<gal::editor::ui_imgui::NodeOutPort>& slots = out_slots_cache[i];
             for (std::size_t s = 0; s < slots.size(); ++s) {
@@ -765,6 +935,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                 hover_target = std::get<0>(port);
             } else {
                 for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    if (!node_visible(static_cast<std::size_t>(i))) continue;
                     const auto rect = node_rect(static_cast<std::size_t>(i));
                     if (cursor.x >= rect.first.x && cursor.x <= rect.second.x &&
                         cursor.y >= rect.first.y && cursor.y <= rect.second.y) {
@@ -786,6 +957,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         // 再和 node.id 比，而不是直接比"下标派生的 EntityId"。节点增删 / 撤销 / 重排后
         // 下标会变，按 id 比对选中框才会一直套在同一批节点上（和 Inspector / 剧情编辑一致）。
         for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            if (!node_visible(i)) continue; // 只绘制当前层的节点
             const gal::ir::Node& node = scene->nodes[i];
             const auto rect = node_rect(i);
             const bool selected = selected_ids.count(node.id) != 0;
@@ -990,8 +1162,29 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             ImGui::TextDisabled(has_node ? "节点操作" : "画布操作");
             ImGui::Separator();
             if (ImGui::BeginMenu("新增节点")) {
-                draw_new_node_items(scene, context, context_editor_x_, context_editor_y_);
+                draw_new_node_items(scene, context, context_editor_x_, context_editor_y_,
+                                    current_parent_id_);
                 ImGui::EndMenu();
+            }
+            // 层级导航：进入子层（仅当被右键的节点有子节点时），或回到上一层。
+            if (has_node) {
+                const std::string ctx_id = scene->nodes[static_cast<std::size_t>(context_node_)].id;
+                bool has_child = false;
+                for (const gal::ir::Node& other : scene->nodes) {
+                    if (other.parent_id == ctx_id) {
+                        has_child = true;
+                        break;
+                    }
+                }
+                if (has_child && ImGui::MenuItem("进入此节点的子层")) {
+                    enter_level(ctx_id);
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            if (!current_parent_id_.empty() && ImGui::MenuItem("返回上一层")) {
+                const gal::ir::Node* parent = scene->find_node(current_parent_id_);
+                enter_level(parent != nullptr ? parent->parent_id : std::string());
+                ImGui::CloseCurrentPopup();
             }
             if (ImGui::MenuItem("重置视图")) {
                 pan_x_ = 0.0f;
@@ -1022,6 +1215,14 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                 }
                 if (ImGui::MenuItem("复制此节点", "Ctrl+D")) {
                     dispatch_duplicate_node(*scene, index, context);
+                }
+                // 添加子节点：落到被右键节点下方偏移一点的位置，并把它设为当前节点的孩子。
+                if (ImGui::MenuItem("添加子节点")) {
+                    const gal::ir::Node& parent = scene->nodes[index];
+                    dispatch_add_node(scene, context, gal::ir::ActionType::Say,
+                                      parent.editor_x + 48.0f, parent.editor_y + kNodeHeight + 32.0f,
+                                      parent.id);
+                    ImGui::CloseCurrentPopup();
                 }
                 ImGui::PushStyleColor(ImGuiCol_Text, kDangerColor);
                 // 用 Selectable 并保持弹窗打开，以便在同一个菜单里展示引用警告。

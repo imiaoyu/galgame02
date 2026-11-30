@@ -92,6 +92,9 @@ Json node_to_json(const Node& n) {
     j.set("title", Json::string(n.title));
     j.set("editor_x", Json::from_number(n.editor_x));
     j.set("editor_y", Json::from_number(n.editor_y));
+    if (!n.parent_id.empty()) {
+        j.set("parent_id", Json::string(n.parent_id));
+    }
     Json arr = Json::array();
     for (const auto& a : n.actions) arr.push(action_to_json(a));
     j.set("actions", std::move(arr));
@@ -107,6 +110,7 @@ bool json_to_node(const Json& j, Node* out, std::string* error) {
     out->title = j.find("title") ? j.find("title")->as_string() : "";
     out->editor_x = j.find("editor_x") ? static_cast<float>(j.find("editor_x")->as_number()) : 0.0f;
     out->editor_y = j.find("editor_y") ? static_cast<float>(j.find("editor_y")->as_number()) : 0.0f;
+    out->parent_id = j.find("parent_id") ? j.find("parent_id")->as_string() : "";
     if (const Json* actions = j.find("actions")) {
         if (actions->type != Json::Type::Array) {
             if (error) *error = "node.actions 必须是数组";

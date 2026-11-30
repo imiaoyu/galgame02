@@ -84,12 +84,15 @@ struct Action {
     double fade_ms = 0.0;
 };
 
-// 节点图上的节点。position 仅编辑器使用，运行时忽略。
+// 节点图上的节点。editor_x / editor_y / parent_id 仅编辑器使用，运行时忽略。
+// parent_id 让同一场景的节点组织成层级画布：空串表示顶层，否则是父节点的 id。
+// 运行时把整张扁平节点表当作执行图，parent_id 只影响编辑器的显示与导航。
 struct Node {
     std::string id;
     std::string title;
     float editor_x = 0.0f;
     float editor_y = 0.0f;
+    std::string parent_id;
     std::vector<Action> actions;
 };
 

@@ -40,6 +40,10 @@ public:
     // 请求把视图聚焦到某个节点（工程树双击、校验面板定位时用）。
     void request_focus(std::size_t node_index) { focus_request_ = static_cast<int>(node_index) + 1; }
 
+    // 双击进入子层：把视图聚焦到 parent == current_parent_id_ 的那些节点。
+    // 传空串表示回到顶层。供工程树等外部入口复用。
+    void enter_level(const std::string& parent_id);
+
     // 菜单 / 快捷键新增节点：放在当前视图中心，避免落在看不见的坐标上。
     void add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type);
 
@@ -51,6 +55,13 @@ private:
 
     // 待聚焦节点：EntityId（下标+1），0 表示无请求；处理完清零。
     int focus_request_ = 0;
+
+    // 当前画布层级：空串 = 顶层，否则为父节点的 id。只影响显示/导航，不进 IR。
+    // 进入子层时重置平移，回到父层保留原平移由简单起见也重置（避免停留在看不见的坐标）。
+    std::string current_parent_id_;
+
+    // 进入子层后请求把本层节点居中（下一帧画布尺寸已知时执行，处理完清零）。
+    bool center_level_request_ = false;
 
     // 上一帧画布尺寸（世界坐标 <-> 屏幕坐标换算需要），用于"视图中心新增节点"。
     float canvas_w_ = 0.0f;
