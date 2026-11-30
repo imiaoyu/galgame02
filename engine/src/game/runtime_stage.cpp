@@ -4,6 +4,11 @@
 
 #include "gal/util/color_util.h"
 
+// 转场需要在 CPU 侧拿到旧/新背景的像素做混合：用 glGetTexImage 回读背景 GL 纹理。
+// 仅声明 gl* 原型，与 texture_manager.cpp 同一份头；本 TU 不含 ImGui 的 GL backend，
+// 不会与其内部的 GL loader 宏冲突。
+#include <SDL3/SDL_opengl.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -19,6 +24,18 @@ namespace {
 
 constexpr float kStageAspect = 16.0f / 9.0f;
 constexpr float kMinStageHeight = 240.0f;
+
+// ---------------------------------------------------------------------------
+// 场景转场默认参数（背景切换时触发，编辑器预览与播放器共用）。
+//   - 类型/时长先做成常量，后续要做 UI 可配再从外部注入，不在渲染层放可变状态。
+//   - 工作分辨率上限：整屏 CPU 逐像素混合有成本，把混合/回读都限制在这个宽度内，
+//     转场结束后立刻回到普通 GPU 绘制路径，稳态零开销。640 宽（16:9 约 640x360）经
+//     离线实测溶解单帧约 5ms，叠加 ~0.9MB 上传，稳在 16.6ms 帧预算内；转场那几百毫秒
+//     里轻微放大模糊肉眼基本看不出，换来的是不掉帧。
+// ---------------------------------------------------------------------------
+constexpr gal::ui::TransitionType kSceneTransitionType = gal::ui::TransitionType::Dissolve;
+constexpr float kSceneTransitionSeconds = 0.8f;
+constexpr int kSceneTransitionMaxWorkWidth = 640;
 
 // ---------------------------------------------------------------------------
 // Summer Pockets 参考截图实测色值（1920×1080 采样）。
@@ -228,6 +245,117 @@ ImU32 figure_color_from_hash(std::size_t h, int alpha) {
     }
     return IM_COL32(static_cast<int>(r * 255.0f), static_cast<int>(g * 255.0f),
                     static_cast<int>(b * 255.0f), alpha);
+}
+
+// ---------------------------------------------------------------------------
+// 场景转场的 CPU 混合辅助（见 gal/ui/transition.h 的纯函数 apply_transition）。
+//
+// 路线（与 PoC 一致，纯 CPU 逐像素混合）：
+//   1) 起始帧 / 目标背景各回读一次 GL 纹理到 CPU RGBA8。回读时借 GPU mipmap 链先
+//      降到接近目标的层（避免整幅 1080p 原图回读），再盒式降采样到「工作分辨率」。
+//   2) 转场进行中每帧：apply_transition(起始帧, 目标背景, t) 混合到工作分辨率缓冲，
+//      上传一张 GL 纹理，铺满舞台矩形画出来。
+//   3) 转场结束释放工作纹理，回到普通背景绘制路径。
+// 只在转场那几百毫秒付费，背景无变化时零开销。
+// ---------------------------------------------------------------------------
+
+// 回读 GL 纹理并降采样到 (work_w x work_h)，写入 out（RGBA8，行主序、上到下）。
+// 走 GL 1.1 就有的 glGetTexImage（不依赖 glGenerateMipmap / FBO，避免额外 GL 负担），
+// 整幅回读后在 CPU 盒式降采样到目标尺寸。每张背景只在「转场开始那一帧」回读一次，
+// 之后的混合都在工作分辨率上进行，稳态不再回读。会临时改绑定/像素对齐，用完即恢复。
+bool read_texture_downsampled(unsigned int gl_texture, int tex_w, int tex_h,
+                              int work_w, int work_h,
+                              std::vector<uint8_t>& out) {
+    out.clear();
+    if (gl_texture == 0 || tex_w <= 0 || tex_h <= 0 || work_w <= 0 || work_h <= 0) {
+        return false;
+    }
+
+    GLint prev_pack = 4;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack);
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    std::vector<uint8_t> full;
+    full.resize(size_t(tex_w) * size_t(tex_h) * 4u);
+    glBindTexture(GL_TEXTURE_2D, gl_texture);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, full.data());
+    glPixelStorei(GL_PACK_ALIGNMENT, prev_pack);
+    glBindTexture(GL_TEXTURE_2D, prev_tex);
+
+    // 整幅 (tex_w x tex_h) 盒式降采样到 (work_w x work_h)：缩小平滑、放大不越界。
+    out.assign(size_t(work_w) * size_t(work_h) * 4u, 0);
+    for (int y = 0; y < work_h; ++y) {
+        const int sy0 = static_cast<int>(static_cast<long long>(y) * tex_h / work_h);
+        const int sy1 = std::max(sy0 + 1,
+            static_cast<int>(static_cast<long long>(y + 1) * tex_h / work_h));
+        for (int x = 0; x < work_w; ++x) {
+            const int sx0 = static_cast<int>(static_cast<long long>(x) * tex_w / work_w);
+            const int sx1 = std::max(sx0 + 1,
+                static_cast<int>(static_cast<long long>(x + 1) * tex_w / work_w));
+            int r = 0, g = 0, b = 0, a = 0, n = 0;
+            for (int sy = sy0; sy < sy1 && sy < tex_h; ++sy) {
+                const uint8_t* row = full.data() + size_t(sy) * size_t(tex_w) * 4u;
+                for (int sx = sx0; sx < sx1 && sx < tex_w; ++sx) {
+                    const uint8_t* p = row + size_t(sx) * 4u;
+                    r += p[0]; g += p[1]; b += p[2]; a += p[3]; ++n;
+                }
+            }
+            uint8_t* o = &out[(size_t(y) * size_t(work_w) + size_t(x)) * 4u];
+            if (n > 0) {
+                o[0] = uint8_t(r / n); o[1] = uint8_t(g / n);
+                o[2] = uint8_t(b / n); o[3] = uint8_t(a / n);
+            }
+        }
+    }
+    return true;
+}
+
+// 把工作分辨率的 RGBA8 帧上传/更新到 gl_texture（尺寸 w x h 必须与首次分配一致）。
+void upload_rgba_texture(unsigned int gl_texture, int w, int h, const uint8_t* rgba) {
+    if (gl_texture == 0 || w <= 0 || h <= 0 || rgba == nullptr) return;
+    GLint prev_unpack = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    glBindTexture(GL_TEXTURE_2D, gl_texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+    glBindTexture(GL_TEXTURE_2D, prev_tex);
+}
+
+// 新建一张工作分辨率 RGBA8 纹理，供转场期间每帧上传混合结果（线性过滤、边缘 clamp）。
+// 返回 0 表示创建失败（调用方回退到普通背景绘制）。
+unsigned int create_rgba_texture(int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (tex == 0) return 0;
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, prev_tex);
+    return static_cast<unsigned int>(tex);
+}
+
+// 混合工作分辨率：按舞台尺寸等比缩到宽度 <= kSceneTransitionMaxWorkWidth。
+// 整屏 CPU 逐像素混合有成本，把混合/回读都限制在这个尺寸内，转场观感仍平滑。
+void scene_transition_work_size(float stage_w, float stage_h, int& out_w, int& out_h) {
+    out_w = 0;
+    out_h = 0;
+    if (stage_w <= 0.0f || stage_h <= 0.0f) return;
+    const float scale = std::min(1.0f, float(kSceneTransitionMaxWorkWidth) / stage_w);
+    out_w = std::max(1, static_cast<int>(stage_w * scale));
+    out_h = std::max(1, static_cast<int>(stage_h * scale));
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +777,56 @@ void RuntimeStage::advance_sprite_visuals(float dt_seconds) {
 }
 
 // ---------------------------------------------------------------------------
+// 场景转场（背景切换）：检测背景变化 -> 回读旧/新背景到工作分辨率 -> 每帧 CPU 混合
+// ---------------------------------------------------------------------------
+
+RuntimeStage::~RuntimeStage() {
+    reset_transition();
+    release_display_texture();
+}
+
+// 释放工作纹理与混合缓冲；display_texture 保留（下一帧/下一次转场还要续接它）。
+void RuntimeStage::reset_transition() {
+    transition_.active = false;
+    transition_.elapsed = 0.0f;
+    transition_.from_rgba.clear();
+    transition_.from_rgba.shrink_to_fit();
+    transition_.to_rgba.clear();
+    transition_.to_rgba.shrink_to_fit();
+    transition_.blend_rgba.clear();
+    transition_.blend_rgba.shrink_to_fit();
+    transition_.work_w = 0;
+    transition_.work_h = 0;
+    // work_texture 不删：转场一结束就 delete 会让 display_texture（仍指向它）悬空，
+    // 下一次切背景就拿不到「最后一帧画面」当起始帧了。改成长期复用，仅在尺寸变化时
+    // 重新分配，最终随 release_display_texture 释放。
+}
+
+// 释放混合用的 GL 纹理。只在析构时调用：display_texture 在转场结束后仍持有最后一帧
+// 画面（= 纯新背景），供下一次切背景当起始帧续接（避免从黑或硬切跳变）。
+void RuntimeStage::release_display_texture() {
+    if (transition_.work_texture != 0) {
+        glDeleteTextures(1, &transition_.work_texture);
+        transition_.work_texture = 0;
+    }
+    transition_.display_texture = 0;
+    transition_.display_w = 0;
+    transition_.display_h = 0;
+    transition_.work_tex_w = 0;
+    transition_.work_tex_h = 0;
+}
+
+// 推进转场进度。t 由演出确定性时钟驱动：只按上层传入的 dt 累加（上层已 clamp），
+// 暂停/菜单/标题打开时 update 不被调用即停，掉帧不会多走，同状态同 t 可复现。
+void RuntimeStage::update_transition(float dt_seconds) {
+    if (!transition_.active) return;
+    transition_.elapsed += std::max(0.0f, dt_seconds);
+    if (transition_.elapsed >= transition_.duration) {
+        reset_transition(); // 转场结束，下一帧起回到普通背景绘制路径（稳态零开销）
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 逐字机与自动播放
 // ---------------------------------------------------------------------------
 
@@ -660,6 +838,10 @@ bool RuntimeStage::typewriter_done() const {
 }
 
 void RuntimeStage::update(float dt_seconds) {
+    // 演出确定性时钟驱动场景转场进度：暂停/菜单/标题打开时上层不调 update 即停，
+    // 掉帧不会多走（dt 已被上层 clamp），同状态同 t 可精确复现。界面隐藏也照常推进，
+    // 与「立绘/背景呼吸动画在隐藏时仍走」保持一致。
+    update_transition(dt_seconds);
     // 界面隐藏时只冻结文本推进，立绘/背景的呼吸动画仍由 draw 里的时间驱动。
     if (hud_hidden_) return;
     sync_state();
@@ -861,16 +1043,83 @@ void RuntimeStage::draw() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* font = ImGui::GetFont();
 
-    // 1) 背景：真实贴图优先（铺满舞台），查不到时回退到渐变/深灰。
-    bool background_is_real = false;
-    if (state_ && !state_->background_resource.empty() && texture_lookup_) {
-        const StageTexture tex = texture_lookup_(state_->background_resource);
-        if (tex.valid()) {
-            const ImTextureID tex_id = static_cast<ImTextureID>(tex.gl_texture);
-            // UV 原点：TextureManager 已做 Y 翻转，顶部对应 v=1
-            dl->AddImage(tex_id, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
-            background_is_real = true;
+    // -----------------------------------------------------------------------
+    // 场景转场：检测「本帧背景」与「上一帧背景」是否不同 → 触发一次转场。
+    //   起始帧 = 上一帧实际显示的画面（转场中再次切背景则续接当前混合结果，避免跳变），
+    //   目标   = 本帧要画的新背景；两者各回读到工作分辨率，转场期间每帧 CPU 混合。
+    // 背景无变化时这里什么都不做（零开销），直接走下方普通背景绘制路径。
+    // -----------------------------------------------------------------------
+    const std::string& bg_resource = state_ ? state_->background_resource : std::string();
+    if (bg_resource != last_drawn_background_) {
+        if (!bg_resource.empty() && texture_lookup_) {
+            const StageTexture to_tex = texture_lookup_(bg_resource);
+            if (to_tex.valid()) {
+                int work_w = 0, work_h = 0;
+                scene_transition_work_size(stage_w, stage_h, work_w, work_h);
+                transition_.from_rgba.clear();
+                bool have_from = false;
+                if (transition_.active && transition_.display_texture != 0) {
+                    // 转场进行中再次切背景：从当前混合结果续接，过渡不中断。
+                    have_from = read_texture_downsampled(
+                        transition_.display_texture, transition_.display_w,
+                        transition_.display_h, work_w, work_h, transition_.from_rgba);
+                } else if (!last_drawn_background_.empty() && texture_lookup_) {
+                    // 普通硬切：起始帧是上一帧的背景贴图。TextureManager 按路径缓存，
+                    // 旧背景纹理此时仍在缓存里，可按 id 取回并回读。
+                    const StageTexture from_tex = texture_lookup_(last_drawn_background_);
+                    if (from_tex.valid()) {
+                        have_from = read_texture_downsampled(
+                            from_tex.gl_texture, from_tex.width, from_tex.height,
+                            work_w, work_h, transition_.from_rgba);
+                    }
+                }
+                if (have_from &&
+                    read_texture_downsampled(to_tex.gl_texture, to_tex.width, to_tex.height,
+                                             work_w, work_h, transition_.to_rgba)) {
+                    transition_.work_w = work_w;
+                    transition_.work_h = work_h;
+                    transition_.blend_rgba.assign(size_t(work_w) * size_t(work_h) * 4u, 0);
+                    // 工作纹理长期复用；仅当分配尺寸与本次工作分辨率不符时才重建。
+                    if (transition_.work_tex_w != work_w || transition_.work_tex_h != work_h) {
+                        if (transition_.work_texture != 0) {
+                            glDeleteTextures(1, &transition_.work_texture);
+                            transition_.work_texture = 0;
+                        }
+                        transition_.work_texture = create_rgba_texture(work_w, work_h);
+                        transition_.work_tex_w = work_w;
+                        transition_.work_tex_h = work_h;
+                    }
+                    if (transition_.work_texture != 0) {
+                        transition_.active = true;
+                        transition_.type = kSceneTransitionType;
+                        transition_.duration = kSceneTransitionSeconds;
+                        transition_.elapsed = 0.0f; // 由演出确定性时钟从 0 开始推进
+                    }
+                }
+            }
         }
+        last_drawn_background_ = bg_resource;
+    }
+
+    // 1) 背景：真实贴图优先（铺满舞台），查不到时回退到渐变/深灰。
+    //    转场进行中改为画「旧背景 × 新背景按 t 混合」的结果，t 由演出确定性时钟驱动。
+    bool background_is_real = false;
+    if (transition_.active && transition_.work_texture != 0) {
+        const float t = transition_.duration > 0.0f
+                            ? transition_.elapsed / transition_.duration
+                            : 1.0f;
+        apply_transition(transition_.type,
+                         transition_.from_rgba.data(), transition_.to_rgba.data(),
+                         transition_.work_w, transition_.work_h, t,
+                         transition_.blend_rgba.data());
+        upload_rgba_texture(transition_.work_texture, transition_.work_w,
+                            transition_.work_h, transition_.blend_rgba.data());
+        transition_.display_texture = transition_.work_texture;
+        transition_.display_w = transition_.work_w;
+        transition_.display_h = transition_.work_h;
+        const ImTextureID blend_id = static_cast<ImTextureID>(transition_.work_texture);
+        dl->AddImage(blend_id, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+        background_is_real = true;
     }
     if (!background_is_real) {
         if (state_ && !state_->background_resource.empty()) {

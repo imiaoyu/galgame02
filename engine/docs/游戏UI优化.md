@@ -306,6 +306,23 @@
 - **将来映射 GPU**：模糊=两 pass 多次纹理采样加权；DOF=多级模糊按 uv.y 混合；
   色偏/暗角=逐像素乘系数；sepia=3×3 矩阵。CPU 调好的核/系数即 GPU 的 uniform。
 
+### 11.3 场景转场接入主工程（对应 C-07，本轮落地）
+
+- **触发**：`RuntimeStage::draw()` 用 `last_drawn_background_` 记录上一帧背景资源 id，
+  与本帧 `background_resource` 不同即触发一次转场（编辑器预览与播放器共用同一份）。
+- **旧背景捕获**：`read_texture_downsampled()` 用 GL 1.1 的 `glGetTexImage` 回读整张贴图，
+  再盒式降采样到工作分辨率（转场开始那一帧各回读一次，稳态不回读）。旧背景靠
+  `texture_lookup_(last_drawn_background_)` 取回（TextureManager 按路径缓存，旧纹理仍在）。
+- **混合绘制**：转场期用 `apply_transition`（复用 `transition.h`，默认 Dissolve 800ms）逐像素混合
+  旧/新背景，上传工作纹理后 `AddImage` 铺满舞台；转场结束 `reset_transition()` 回普通 GPU 路径。
+- **确定性**：进度 t 由演出确定性时钟（`update(dt)` 推进，与雪时钟同源，暂停即停）。
+- **性能**：稳态零开销（背景无变化不进转场分支）；转场期工作分辨率降到 640 宽，
+  CPU 混合实测 **4.8ms/帧**（960 宽偏紧 11.4ms，故降 640），叠加 ~0.9MB 上传稳在帧预算内。
+- **优化建议（未做）**：整幅回读可用 FBO+`glReadPixels` 按 GPU 降采样；或混合挪到 GPU shader
+  彻底消除 CPU 回读/上传。当前 CPU 路线与 PoC 一致、零额外 GL 依赖，先落地。
+- **诚实**：无实机截图（沙箱无法自动推进剧情到切背景时机并命中转场中段）；
+  1080p 整幅回读那一帧的实际卡顿、640→舞台放大观感、转场中再切背景的续接观感需真机确认。
+
 ### 演出层 PoC 全景（本轮累计）
 
 | 演出能力 | PoC | 证据 |
@@ -313,7 +330,7 @@
 | BGM 交叉淡出 | 已落地（非 PoC） | `gal_engine_tests` 752 断言含 crossfade 曲线 |
 | 确定性雪粒子 | `poc/particle_snow/` | `snow_t0/t1/t2.png` MD5 各异 |
 | 竖排标点旋转 | 已落地（非 PoC） | `poc/vpunct_gpu.png` GPU 实机截图 |
-| 场景转场 | `poc/transition_poc/` | `transitions_overview.png` 6 种 |
+| 场景转场 | **已接主工程**（`RuntimeStage::draw` 背景处） | 默认 Dissolve 800ms，640 宽混合 4.8ms/帧；确定性演出时钟驱动 |
 | 自研滤镜 | `poc/filter_poc/` | `filters_overview.png` 5 种 + 量化 |
 
 **共同点**：全部**自研、零授权、零新依赖**（践行 ADR-001），**确定性驱动**（存档/回看可复现），

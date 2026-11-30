@@ -15,6 +15,7 @@
 
 #include "gal/game/story_runner.h"
 #include "gal/ui/theme.h"
+#include "gal/ui/transition.h"
 #include "gal/ui/ui_layout.h"
 
 #include <functional>
@@ -65,6 +66,10 @@ using RailActionHandler = std::function<void(RailAction)>;
 
 class RuntimeStage {
 public:
+    // 释放转场占用的 GL 纹理（背景切换混合用）。需要 GL 上下文仍有效，与其它 GL
+    // 资源持有者（TextureManager）同一释放时机。
+    ~RuntimeStage();
+
     // 传入当前执行器状态（可为 nullptr）。只保存指针，不复制。
     void set_state(const StageState* state);
     void set_theme(const gal::ui::Theme* theme);
@@ -139,6 +144,38 @@ private:
             return p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
         }
     };
+
+    // 场景转场：切背景时把「上一帧显示的画面」按转场类型过渡到新背景（溶解/淡入淡出/
+    // 擦除/闪白/震动，见 gal/ui/transition.h）。转场帧是 (起始画面, 目标背景, t) 的解析函数，
+    // t 由演出确定性时钟驱动（update 的 dt 累加：暂停即停、同状态同 t 可复现）。
+    // 成本只在转场进行中的那几百毫秒发生：起始帧 / 目标背景各回读一次 GL 纹理到
+    // 工作分辨率，之后每帧 CPU 混合 + 更新一张 GL 纹理铺满舞台；背景无变化时零开销。
+    struct SceneTransition {
+        bool active = false;
+        gal::ui::TransitionType type = gal::ui::TransitionType::Dissolve;
+        float elapsed = 0.0f;             // 已进行时长（演出确定性时钟，秒）
+        float duration = 0.8f;            // 总时长（秒）
+        int work_w = 0;                   // 混合工作分辨率（<= 舞台尺寸，控制 CPU 成本）
+        int work_h = 0;
+        std::vector<uint8_t> from_rgba;   // 起始画面（work_* RGBA8）
+        std::vector<uint8_t> to_rgba;     // 目标背景（work_* RGBA8，转场期间不变）
+        std::vector<uint8_t> blend_rgba;  // 本帧混合结果（work_* RGBA8）
+        unsigned int work_texture = 0;    // 混合结果上传的 GL 纹理（转场期间每帧更新）
+        int work_tex_w = 0;               // work_texture 当前分配的尺寸（尺寸变了才重建）
+        int work_tex_h = 0;
+        unsigned int display_texture = 0; // 上一帧实际显示的混合结果（供转场中再次切背景续接）
+        int display_w = 0;                // display_texture 的尺寸
+        int display_h = 0;
+    };
+    SceneTransition transition_;
+    // 上一帧画出的背景资源 id：与本帧不同即触发一次转场。
+    std::string last_drawn_background_;
+    // 推进转场计时（update 调用）；到时结束并释放混合资源。
+    void update_transition(float dt_seconds);
+    // 释放工作纹理与混合缓冲（转场结束/背景无变化时；display_texture 保留供续接）。
+    void reset_transition();
+    // 释放 display_texture（仅析构时调用：转场结束后它仍持有最后一帧画面供续接）。
+    void release_display_texture();
 
     // 新台词 / 新选项组时重置逐字机、自动计时与选择结果。
     void sync_state();
