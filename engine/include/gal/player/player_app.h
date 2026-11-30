@@ -137,6 +137,12 @@ private:
     bool snow_enabled_ = false;
     float snow_time_ = 0.0f;
 
+    // 验证用全屏滤镜门控：默认关闭（filter_ 保持舞台默认的极轻微暗角），
+    // 设环境变量 GAL_FILTER=1 时才构造一份「暗角 + 暖色偏 + 背景模糊」的
+    // ScreenFilterSettings 注入舞台，用于在真机游戏画面上确认滤镜生效。
+    // 不设该环境变量时这段完全不执行，默认行为不变。
+    bool filter_enabled_ = false;
+
     // 启动先进标题画面（商业 galgame 的基本盘），选「开始/继续」才进入游戏。
     bool title_screen_ = true;
     bool game_menu_open_ = false;          // 游戏内 Esc 菜单

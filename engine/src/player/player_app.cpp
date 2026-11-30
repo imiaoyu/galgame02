@@ -171,6 +171,26 @@ bool PlayerApp::initialize(const std::string& project_path) {
         && std::strcmp(env, "0") != 0) {
         new_game();
     }
+    // 验证用全屏滤镜门控：设 GAL_FILTER=1 时把一份「暗角 + 暖色偏 + 背景模糊」的
+    // ScreenFilterSettings 注入舞台，用于在真机游戏画面上确认自研滤镜生效。
+    // 不设该环境变量时不注入，舞台保持默认参数，观感与之前完全一致。
+    if (const char* env = std::getenv("GAL_FILTER"); env != nullptr && env[0] != '\0'
+        && std::strcmp(env, "0") != 0) {
+        gal::ui::ScreenFilterSettings fs;
+        fs.vignette_enabled = true;
+        fs.vignette_strength = 0.65f;      // 四角明显压暗
+        fs.vignette_inner = 0.30f;
+        fs.vignette_outer = 0.90f;
+        fs.grade_enabled = true;
+        fs.grade_r = 1.18f;                // 暖黄档（PoC 一致）
+        fs.grade_g = 1.02f;
+        fs.grade_b = 0.80f;
+        fs.blur_enabled = true;            // 背景轻微柔焦，突出前景
+        fs.blur_radius = 4;
+        fs.blur_sigma = 2.0f;
+        stage_.set_filter_settings(fs);
+        filter_enabled_ = true;
+    }
     return true;
 }
 

@@ -81,16 +81,28 @@ static void render_frame(std::vector<uint8_t>& fb, const std::vector<Particle>& 
             if (p.layer != L) continue;
             ScreenPos s = evaluate(p, t);
             int cx = int(s.x + 0.5f), cy = int(s.y + 0.5f);
-            int rad = std::max(1, int(s.size + 0.5f));
+            // 柔和羽化旋转椭圆：半径取两半轴较大者做包围，逐像素按归一化椭圆距离
+            // 计算软边 alpha（越靠边越透明），形状/旋转来自 evaluate 的确定性输出。
+            float rad = std::max(1.0f, s.size);
+            float ax = s.shape_ax, ay = s.shape_ay;         // 椭圆两半轴（相对 size）
+            float cs = std::cos(s.rot), sn = std::sin(s.rot);
+            int R = int(rad * std::max(ax, ay) + 0.5f);
             int a = int(s.alpha * 255.f + 0.5f);
-            for (int dy = -rad; dy <= rad; ++dy) {
-                for (int dx = -rad; dx <= rad; ++dx) {
-                    if (dx*dx + dy*dy > rad*rad) continue;
+            for (int dy = -R; dy <= R; ++dy) {
+                for (int dx = -R; dx <= R; ++dx) {
                     int X = cx + dx, Y = cy + dy;
                     if (X < 0 || X >= kWidth || Y < 0 || Y >= kHeight) continue;
-                    // 边缘略微柔和（越靠边越透明）
-                    float d = std::sqrt(float(dx*dx + dy*dy)) / float(rad);
-                    int aa = int(a * (1.f - 0.5f * d));
+                    // 逆旋转到椭圆局部坐标，再按半轴归一化
+                    float lx =  float(dx) * cs + float(dy) * sn;
+                    float ly = -float(dx) * sn + float(dy) * cs;
+                    float ex = lx / (rad * ax), ey = ly / (rad * ay);
+                    float d2 = ex * ex + ey * ey;             // 1.0 = 椭圆边缘
+                    if (d2 > 1.0f) continue;
+                    float d = std::sqrt(d2);
+                    // 边缘柔和：核心实、外缘渐隐（软边羽化，非硬边圆）
+                    float fall = 1.0f - 0.85f * d * d * (3.0f - 2.0f * d);
+                    int aa = int(a * fall);
+                    if (aa <= 0) continue;
                     uint8_t* px = &fb[(size_t(Y) * kWidth + X) * 4];
                     // 白雪 + source-over alpha 混合
                     px[0] = uint8_t((255 * aa + px[0] * (255 - aa)) / 255);

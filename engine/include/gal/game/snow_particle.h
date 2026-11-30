@@ -40,12 +40,15 @@ public:
     using Particle  = snow_model::Particle;
 
     // 复现性自检：同一 t 算两遍应完全一致（供测试/自检调用）。
+    // 覆盖全部输出字段：位置 / 大小 / 透明度 / 椭圆形状 / 旋转角（逐字段比对）。
     static bool self_check(float t) {
         const std::vector<Particle>& ps = snow_model::particles();
         for (int i = 0; i < kNumParticles; ++i) {
             const ScreenPos a = snow_model::evaluate(ps[i], t);
             const ScreenPos b = snow_model::evaluate(ps[i], t);
-            if (a.x != b.x || a.y != b.y || a.size != b.size || a.alpha != b.alpha) {
+            if (a.x != b.x || a.y != b.y || a.size != b.size || a.alpha != b.alpha
+                || a.shape_ax != b.shape_ax || a.shape_ay != b.shape_ay
+                || a.rot != b.rot) {
                 return false;
             }
         }
@@ -58,6 +61,38 @@ public:
         snow_model::each_particle(time_sec, std::forward<Fn>(emit));
     }
 
+private:
+    // 把一片雪画成「柔和羽化的旋转椭圆」。
+    // 真雪花边缘柔和渐隐、形状不规则，不是硬边实心圆。做法：把椭圆当成凸多边形
+    // 分 **3 层同心** 填充（外层 alpha 低、内层 alpha 高），叠加出径向渐隐的软边，
+    // 近似一个预生成的径向渐变雪点纹理——但**无需纹理资源、无需绑定 GL 纹理**，
+    // 且每层顶点完全由 (cx, cy, size, shape_ax, shape_ay, rot) 算出 → 确定性可复现。
+    //
+    //   kLayers[i] = { 半径比例, alpha 比例 }：外圈大而淡（羽化晕），内核小而实。
+    //   3 层叠加后中心不透明度接近基准 alpha，边缘平滑过渡到 0，硬边消失。
+    struct FeatherLayer { float radius_scale; float alpha_scale; };
+    static constexpr FeatherLayer kFeatherLayers[3] = {
+        { 1.00f, 0.30f },   // 外晕：最淡，负责柔化边缘
+        { 0.66f, 0.55f },   // 中层
+        { 0.36f, 1.00f },   // 内核：最实，撑起雪点的“芯”
+    };
+
+    // 用凸多边形填充一个旋转椭圆（cx,cy 中心；rx,ry 两半轴；rot 旋转角；seg 段数）。
+    static void add_soft_ellipse(ImDrawList* dl, float cx, float cy, float rx, float ry,
+                                 float rot, int seg, ImU32 col) {
+        ImVec2 pts[16];
+        const float cr = std::cos(rot), sr = std::sin(rot);
+        for (int s = 0; s < seg; ++s) {
+            const float a = float(s) * (6.2831853f / float(seg));
+            const float lx = std::cos(a) * rx;   // 椭圆局部坐标
+            const float ly = std::sin(a) * ry;
+            pts[s].x = cx + lx * cr - ly * sr;   // 旋转到屏幕坐标
+            pts[s].y = cy + lx * sr + ly * cr;
+        }
+        dl->AddConvexPolyFilled(pts, seg, col);
+    }
+
+public:
     // 把整片雪画到 DrawList 上。
     //   draw_list : 目标绘制列表（建议 GetForegroundDrawList，盖在舞台与 UI 之上）
     //   stage_min/stage_max : 舞台矩形在屏幕上的像素坐标（来自 RuntimeStage::stage_rect）
@@ -76,17 +111,32 @@ public:
         each_particle(time_sec, [&](const ScreenPos& s) {
             const float px = stage_min.x + s.x * sx;
             const float py = stage_min.y + s.y * sy;
-            const float radius = s.size * sx; // 近大远小随舞台等比缩放
+            const float radius = s.size * sx; // 基准半径随舞台等比缩放（近大远小）
             const int alpha = int(s.alpha * 255.0f + 0.5f);
             if (alpha <= 0) return;
-            const ImU32 col = IM_COL32(255, 255, 255, alpha);
-            if (radius >= 1.0f) {
-                draw_list->AddCircleFilled(ImVec2(px, py), radius, col);
+
+            if (radius >= 2.0f) {
+                // 柔和羽化椭圆：逐层缩放半径、按比例衰减 alpha，叠加出软边渐隐。
+                const float rx0 = radius * s.shape_ax;       // 椭圆半长轴
+                const float ry0 = radius * s.shape_ay;       // 椭圆半短轴
+                constexpr int kSeg = 12;                     // 段数固定 → 确定性
+                for (const FeatherLayer& L : kFeatherLayers) {
+                    const int la = int(float(alpha) * L.alpha_scale + 0.5f);
+                    if (la <= 0) continue;
+                    add_soft_ellipse(draw_list, px, py,
+                                     rx0 * L.radius_scale, ry0 * L.radius_scale,
+                                     s.rot, kSeg, IM_COL32(255, 255, 255, la));
+                }
+            } else if (radius >= 1.0f) {
+                // 中等偏小：单层柔和圆（羽化收益变小，省顶点）
+                draw_list->AddCircleFilled(ImVec2(px, py), radius,
+                                           IM_COL32(255, 255, 255, alpha), 8);
             } else {
                 // 极小粒子退化为 1~2px 方块，避免半径 <1 被裁成不可见
                 const float half = radius >= 0.5f ? 1.0f : 0.5f;
                 draw_list->AddRectFilled(ImVec2(px - half, py - half),
-                                         ImVec2(px + half, py + half), col);
+                                         ImVec2(px + half, py + half),
+                                         IM_COL32(255, 255, 255, alpha));
             }
         });
     }

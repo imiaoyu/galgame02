@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>雪花真实性升级 · 真机图</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; margin-bottom: 12px; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>雪花真实性升级 · 真机图（GAL_AUTOSTART=1 + GAL_SNOW=1）</h1>
+  <p class="sub">改造后：柔和羽化椭圆边缘 + 不规则大小/形状 + 多频率湍流漂移 + 风 + 生命周期淡入淡出。全部保持 f(t,seed) 确定性可复现。</p>
+  <img src="player_snow_improved.png" alt="改造后雪景真机图">
+  <p class="note">
+    对比改造前（硬边均匀白圆点 + 单一 sin 漂移）：改造后边缘柔和羽化、大小/形状/透明度各不相同、分布更自然。<br>
+    诚实说明：这是真机 gal_player 游戏画面截图（真 SDL3+ImGui+OpenGL 管线），可看到三层景深雪。羽化参数为首版经验值，最终手感需按具体作品微调。
+  </p>
+</body>
+</html>
