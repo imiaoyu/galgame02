@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>下雨真机图 · GAL_RAIN=1</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>下雨真机图 · gal_player（GAL_AUTOSTART=1 + GAL_RAIN=1）</h1>
+  <p class="sub">用 tools/capture_player.py 抓取正在运行的 gal_player 真实窗口（真 SDL3+ImGui+OpenGL 管线渲染）。</p>
+  <img src="player_rain_ingame.png" alt="下雨真机图">
+  <p class="note">
+    诚实说明：截图抓的是 gal_player 主窗口。GAL_RAIN=1 开雨（雨丝斜向、拉长竖条），GAL_AUTOSTART=1 跳过标题门直接进游戏。
+    若雨丝可见则证明下雨效果在真机游戏画面生效。请看图确认雨丝是否可见。
+  </p>
+</body>
+</html>

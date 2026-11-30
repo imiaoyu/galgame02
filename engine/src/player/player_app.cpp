@@ -7,6 +7,7 @@
 #include "gal/game/window_mode.h"
 #include "gal/game/save_runner.h"
 #include "gal/game/snow_particle.h"
+#include "gal/game/rain_particle.h"
 #include "gal/game/ui_kit.h"
 
 #include "imgui.h"
@@ -156,6 +157,11 @@ bool PlayerApp::initialize(const std::string& project_path) {
     if (const char* env = std::getenv("GAL_SNOW"); env != nullptr && env[0] != '\0'
         && std::strcmp(env, "0") != 0) {
         snow_enabled_ = true;
+    }
+    // 确定性下雨默认关闭；设环境变量 GAL_RAIN=1 可打开看效果（无需改代码重编）。
+    if (const char* env = std::getenv("GAL_RAIN"); env != nullptr && env[0] != '\0'
+        && std::strcmp(env, "0") != 0) {
+        rain_enabled_ = true;
     }
     // 启动即按存档里的窗口设置开窗：全屏 / 上次分辨率在重启后仍然生效。
     gal::game::apply_window_mode(host_.window(), settings_, /*recenter=*/true);
@@ -621,6 +627,9 @@ void PlayerApp::draw_stage() {
     // 确定性下雪：默认关闭。打开后盖在舞台之上，按演出时钟画出整片雪。
     if (snow_enabled_) draw_snow();
 
+    // 确定性下雨：默认关闭。打开后盖在舞台之上（和雪一样），按演出时钟画出雨丝。
+    if (rain_enabled_) draw_rain();
+
     const ImGuiIO& io = ImGui::GetIO();
     const bool overlay_open = title_screen_ || game_menu_open_ || save_overlay_
         || settings_overlay_ || backlog_overlay_ || record_overlay_;
@@ -655,6 +664,19 @@ void PlayerApp::draw_snow() {
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     game::SnowParticles::draw(dl, stage_min, stage_max, snow_time_);
+}
+
+void PlayerApp::draw_rain() {
+    // 确定性下雨：雨丝位置是 rain_time_（演出确定性时钟）的解析函数（见 rain_model.h），
+    // 无跨帧累积状态，同 t 可精确复现。舞台矩形复用 RuntimeStage 实际渲染的那一个
+    //（stage_rect），与雪/背景/立绘同取景。
+    ImVec2 stage_min, stage_max;
+    if (!stage_.stage_rect(&stage_min, &stage_max)) return;
+
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    // wind：雨丝斜向比例（0=垂直，>0 向右斜）。
+    const float wind = 0.12f;
+    game::RainParticles::draw(dl, stage_min, stage_max, rain_time_, wind);
 }
 
 void PlayerApp::draw_end_card() {

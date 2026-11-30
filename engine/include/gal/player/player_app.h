@@ -70,6 +70,9 @@ private:
     // 把确定性下雪粒子画到前台 DrawList（盖在舞台与 UI 之上）。
     // 仅当 snow_enabled_ 为真时由 draw_stage 调用；关掉时完全不进这条路径。
     void draw_snow();
+    // 把确定性下雨粒子（拉长雨丝）画到前台 DrawList（盖在舞台与 UI 之上）。
+    // 仅当 rain_enabled_ 为真时由 draw_stage 调用；关掉时完全不进这条路径。
+    void draw_rain();
     void draw_title();
     void draw_end_card();
     void draw_save_overlay();
@@ -146,6 +149,11 @@ private:
     // 演出已播放时长」的确定函数，与帧率/掉帧无关，读档后从 0 重新确定性推进。
     bool snow_enabled_ = false;
     float snow_time_ = 0.0f;
+
+    // 确定性下雨：默认关闭（不影响现有画面）。打开后每帧按 rain_time_ 画雨丝。
+    // rain_time_ 与 snow_time_ 同源（演出确定性时钟，暂停即停、读档复位）。
+    bool rain_enabled_ = false;
+    float rain_time_ = 0.0f;
 
     // 验证用全屏滤镜门控：默认关闭（filter_ 保持舞台默认的极轻微暗角），
     // 设环境变量 GAL_FILTER=1 时才构造一份「暗角 + 暖色偏 + 背景模糊」的

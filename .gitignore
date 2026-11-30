@@ -41,3 +41,10 @@ engine/poc/**/build_poc/
 
 # ── SDL3.dll 等会被 build POST_BUILD 复制到源码树的情况 ─
 engine/SDL3.dll
+
+# 测试运行产物 / Python 缓存（本轮 agent 跑验证时生成，不入库）
+engine/saves/
+engine/probe_saves/
+saves/
+__pycache__/
+*.pyc
