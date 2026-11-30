@@ -22,6 +22,13 @@
 // 设计空间沿用 PoC 的 640x360（16:9），与播放器舞台（kStageAspect = 16/9）
 // 同比例；映射到实际像素时按舞台矩形等比缩放即可（见各渲染层）。
 //
+// ★ 分形雪花升级（本轮）：每片雪不再是「羽化白圆盘」，而是**程序化六瓣分形雪花**：
+//   中心芯 + 6 条主辐射枝 + 每枝两段侧分叉 + 可选极淡光晕。关键是**每片雪形状不同**：
+//   枝长比例 / 分叉起点 / 分叉长度 / 分叉张开角 / 芯半径由粒子索引确定性哈希派生
+//   （f(t, seed)），形状随 evaluate 输出的 rot 缓慢自转（仍是 t 的解析式）。渲染层
+//   （ImDrawList / 软件光栅化）按**同一份归一化线段描边规格**各自实现，保证
+//   「实机雪 == 离线 PNG 雪」。
+//
 // ★ 零依赖约束：本头文件**不得** include imgui / SDL / 任何第三方库。
 //   原因：poc/particle_snow 是独立 CMake 工程、不链引擎，也要 include 这一份，
 //   以保证「实机雪 == 离线 PNG 雪」。渲染层（ImDrawList / 软件光栅化）各自实现。
@@ -52,6 +59,38 @@ inline constexpr std::uint32_t kSeed    = 20261130u; // 与 PoC 同种子
 // 正值 = 向右吹。配合下面的阵风（gust）叠加出「整体偏移 + 不规则摆动」。
 inline constexpr float kWindSpeed = 10.0f;
 
+// ---------------------------------------------------------------------------
+// ★ 程序化分形雪花：归一化几何规格（本模型给出，两个渲染层共用同一份）。
+//
+// 「形状」= 六瓣辐射结构：中心芯 + 6 条主辐射枝 + 每枝 2 段侧分叉。为了让实机
+// （ImDrawList）与离线（软件光栅化）画出一模一样的雪花，这里把几何定义成**归一化
+// 线段描边规格**：所有长度以「主枝长 = 1.0」为单位、角度为弧度，线段端点在雪花局部
+// 坐标系（+x 为瓣方向，旋转 rot 把它转到屏幕方向）。渲染层只需：
+//     端点 = 中心 + rot(局部端点) × size × 比例
+// 再按描边逐段画线、画中心芯即可。无状态、纯函数。
+//
+// 每片雪的个性（枝长/分叉/角度/芯半径）由粒子索引确定性哈希派生 → 形状各不相同，
+// 但仍是 f(t, seed)：seed 定下来后几何固定，形状随 t 只通过 rot 自转（解析式），可复现。
+// （类型定义在此处供 Particle 引用；派生/展开函数在下方 hash_range 之后。）
+// ---------------------------------------------------------------------------
+inline constexpr int   kFlakeArms = 6;                            // 六瓣辐射
+inline constexpr float kFlakeDeg  = 6.2831853f / float(kFlakeArms); // 瓣间 60°
+
+// 每片雪的归一化雪花几何（seed 派生，长度相对主枝长 1.0）
+struct SnowflakeShape {
+    float arm_len     = 1.0f;    // 主枝长（已归一化为 1，预留调制位）
+    float branch_at   = 0.58f;   // 第一段分叉起点（沿主枝的位置比例）
+    float branch_len  = 0.30f;   // 第一段分叉长度（相对主枝长）
+    float branch_ang  = 1.0472f; // 分叉相对主枝的张开角（≈60°）
+    float branch2_at  = 0.80f;   // 第二段分叉起点（更靠末端）
+    float branch2_len = 0.18f;   // 第二段分叉长度
+    float core_r      = 0.16f;   // 中心芯半径（相对主枝长）
+};
+
+// 雪花描边线段规格（局部坐标，主枝长=1）：{ x0, y0, x1, y1, alpha 比例 }。
+// 主枝 a=1.0（最实）；第一段分叉 a=0.78（略淡）；第二段分叉 a=0.60（更细更淡）。
+struct FlakeStroke { float x0, y0, x1, y1, a; };
+
 // 单个粒子的静态参数：固定种子派生 → 参数固定 → 任意 t 可复现。
 struct Particle {
     // —— 前段：与原版逐行一致（区间 / rng 抽取顺序都不变）——
@@ -72,6 +111,7 @@ struct Particle {
     float shape_ax = 1.0f;        // 椭圆半长轴比（相对 size）
     float shape_ay = 1.0f;        // 椭圆半短轴比（相对 size）
     float wob    = 0.0f;          // 形状不规则度（半径脉动幅度，0~0.22）
+    SnowflakeShape flake;         // ★ 分形雪花几何（seed 派生，每片形状不同）
 };
 
 // 单个粒子在时间 t 的屏幕位置 + 渲染所需的大小/形状/透明度（设计空间坐标）。
@@ -96,6 +136,44 @@ inline float hash01(std::uint32_t h) {
 // 把哈希映射到 [lo,hi)
 inline float hash_range(std::uint32_t h, float lo, float hi) {
     return lo + (hi - lo) * hash01(h);
+}
+
+// 由粒子索引确定性哈希派生一片雪的雪花几何（不抽 rng、不干扰前段流）。
+inline SnowflakeShape make_snowflake_shape(std::uint32_t h) {
+    SnowflakeShape s;
+    s.branch_at   = hash_range(h >> 5,  0.50f, 0.66f);   // 分叉起点
+    s.branch_len  = hash_range(h >> 15, 0.24f, 0.38f);   // 分叉长度
+    s.branch_ang  = hash_range(h >> 21, 0.92f, 1.22f);   // 张开角 ~53°~70°
+    s.branch2_at  = hash_range(h >> 2,  0.74f, 0.88f);   // 末段分叉起点
+    s.branch2_len = s.branch_len * hash_range(h >> 23, 0.45f, 0.75f);
+    s.core_r      = hash_range(h >> 12, 0.12f, 0.20f);   // 芯半径
+    return s;
+}
+
+// 按一片雪的几何生成它的 30 段描边（6 瓣 × [主枝 + 2 段分叉 × 2 侧]）。
+// 端点为雪花局部坐标（+x 为瓣方向），长度已归一化到主枝长=1，确定性、无状态。
+inline void make_snowflake_strokes(const SnowflakeShape& s, FlakeStroke* out) {
+    int n = 0;
+    for (int k = 0; k < kFlakeArms; ++k) {
+        const float a  = float(k) * kFlakeDeg;
+        const float dx = std::cos(a), dy = std::sin(a);   // 主枝方向
+        // 主枝：从中心指向瓣端
+        out[n++] = { 0.0f, 0.0f, dx * s.arm_len, dy * s.arm_len, 1.00f };
+        // 第一段分叉起点（沿主枝 branch_at 处）
+        const float bx = dx * s.branch_at, by = dy * s.branch_at;
+        // 第二段分叉起点（沿主枝 branch2_at 处，更靠末端）
+        const float bx2 = dx * s.branch2_at, by2 = dy * s.branch2_at;
+        // 两侧分叉：把瓣方向旋转 ±branch_ang 后按各自长度伸出（斜出 ~60°）
+        for (int side = 0; side < 2; ++side) {
+            const float sgn = side == 0 ? 1.0f : -1.0f;
+            const float c   = std::cos(a + sgn * s.branch_ang);
+            const float sn  = std::sin(a + sgn * s.branch_ang);
+            out[n++] = { bx, by,
+                         bx + c * s.branch_len,  by + sn * s.branch_len,  0.78f };
+            out[n++] = { bx2, by2,
+                         bx2 + c * s.branch2_len, by2 + sn * s.branch2_len, 0.60f };
+        }
+    }
 }
 
 // 用固定种子派生静态参数（前段数值区间与原 PoC make_particles 逐行一致；
@@ -149,6 +227,7 @@ inline std::vector<Particle> make_particles() {
             p.shape_ax  = hash_range(h >> 9, 1.00f, 1.28f);            // 椭圆拉长
             p.shape_ay  = hash_range(h >> 13, 0.74f, 1.00f);           // 椭圆压扁
             p.wob       = hash_range(h >> 19, 0.06f, 0.22f);           // 不规则脉动
+            p.flake     = make_snowflake_shape(h);                     // ★ 分形雪花几何
         }
     }
     return out;

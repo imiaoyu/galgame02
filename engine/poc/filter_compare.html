@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>自研滤镜真机对比（开滤镜 vs 未开）</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  figure { margin: 0; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  figcaption { font-size: 13px; margin-top: 4px; color: #bbb; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>自研滤镜真机对比（开滤镜 vs 未开）</h1>
+  <p class="sub">GAL_AUTOSTART=1 进第一幕；GAL_FILTER=1 开暗角+暖色偏+背景模糊。同场景相除消掉画面内容差异，纯看滤镜效果。</p>
+  <div class="row">
+    <figure>
+      <img src="player_nofilter_ingame.png" alt="未开滤镜">
+      <figcaption>未开滤镜（对照）</figcaption>
+    </figure>
+    <figure>
+      <img src="player_filter_ingame.png" alt="开滤镜">
+      <figcaption>开滤镜：暗角四角压暗 + 暖色偏</figcaption>
+    </figure>
+  </div>
+  <p class="note">
+    量化：暗角亮度比 中心≈1.03 → 角部 0.747（压暗 25%），单调下降=径向特征；色偏偏暖 R/B 0.887→1.153。<br>
+    背景**轻微柔焦**同时生效（blur_radius 4、sigma 2.0）。诚实说明：转场期间滤镜让位，转场结束才补算；1080p 整幅回读那一帧的实际卡顿需真机确认；暗角实际观感有人眼主观性。
+  </p>
+</body>
+</html>

@@ -171,21 +171,29 @@ bool PlayerApp::initialize(const std::string& project_path) {
         && std::strcmp(env, "0") != 0) {
         new_game();
     }
-    // 验证用全屏滤镜门控：设 GAL_FILTER=1 时把一份「暗角 + 暖色偏 + 背景模糊」的
-    // ScreenFilterSettings 注入舞台，用于在真机游戏画面上确认自研滤镜生效。
-    // 不设该环境变量时不注入，舞台保持默认参数，观感与之前完全一致。
+    // 验证用全屏滤镜门控：设 GAL_FILTER 时把一份 ScreenFilterSettings 注入舞台，
+    // 用于在真机游戏画面上确认自研滤镜生效。取值：
+    //   1 / full     = 暗角 + 暖色偏 + 背景模糊（完整滤镜）
+    //   vignette     = 只暗角
+    //   grade        = 只暖色偏
+    //   blur         = 只背景模糊
+    // 不设或设 0 时不注入，舞台保持默认参数，观感与之前完全一致。
     if (const char* env = std::getenv("GAL_FILTER"); env != nullptr && env[0] != '\0'
         && std::strcmp(env, "0") != 0) {
+        const std::string mode = env;
         gal::ui::ScreenFilterSettings fs;
-        fs.vignette_enabled = true;
+        const bool want_vignette = (mode == "1" || mode == "full" || mode == "vignette");
+        const bool want_grade    = (mode == "1" || mode == "full" || mode == "grade");
+        const bool want_blur     = (mode == "1" || mode == "full" || mode == "blur");
+        fs.vignette_enabled = want_vignette;
         fs.vignette_strength = 0.65f;      // 四角明显压暗
         fs.vignette_inner = 0.30f;
         fs.vignette_outer = 0.90f;
-        fs.grade_enabled = true;
+        fs.grade_enabled = want_grade;
         fs.grade_r = 1.18f;                // 暖黄档（PoC 一致）
         fs.grade_g = 1.02f;
         fs.grade_b = 0.80f;
-        fs.blur_enabled = true;            // 背景轻微柔焦，突出前景
+        fs.blur_enabled = want_blur;       // 背景轻微柔焦，突出前景
         fs.blur_radius = 4;
         fs.blur_sigma = 2.0f;
         stage_.set_filter_settings(fs);
@@ -262,6 +270,47 @@ void PlayerApp::new_game() {
     stage_.set_auto_mode(false);
     stage_.set_hud_hidden(false);
     close_overlays();
+}
+
+// ---------------------------------------------------------------------------
+// 验证/截图用跳转入口。复用 StoryRunner::restore() 这条确定性重放路径
+//（与读档完全一致：清空音频命令/回看、复位舞台状态、跑到第一个"停"），
+// 不引入第二套跳转逻辑。仅在命令行显式传 --scene / --goto 时才被调用，
+// 不传时完全不执行，默认行为不变。
+// ---------------------------------------------------------------------------
+bool PlayerApp::jump_to_scene(const std::string& scene_id) {
+    if (project_.find_scene(scene_id) == nullptr) {
+        notify("跳转失败：找不到场景 " + scene_id);
+        return false;
+    }
+    // 未开局（还在标题门）时先初始化 runner；已开局则复用现有 runner。
+    if (runner_ == nullptr) new_game();
+    if (runner_ == nullptr) return false;
+    const ir::Scene* scene = project_.find_scene(scene_id);
+    std::map<std::string, std::string> vars = runner_->variables();
+    if (!runner_->restore(scene_id, scene->entry_node, 0, vars)) {
+        notify("跳转失败：场景入口节点缺失 " + scene_id);
+        return false;
+    }
+    title_screen_ = false;
+    return true;
+}
+
+bool PlayerApp::goto_node(const std::string& node_id) {
+    if (runner_ == nullptr) new_game();
+    if (runner_ == nullptr) return false;
+    std::map<std::string, std::string> vars = runner_->variables();
+    // restore 到目标节点、动作序号 0，跑到第一个"停"的稳定态。
+    if (!runner_->restore(runner_->scene_id(), node_id, 0, vars)) {
+        notify("跳转失败：找不到节点 " + node_id);
+        return false;
+    }
+    title_screen_ = false;
+    return true;
+}
+
+void PlayerApp::start_without_title() {
+    if (runner_ == nullptr) new_game(); // 仅在还在标题门时开局；已开局则无操作
 }
 
 void PlayerApp::shutdown() {
@@ -394,6 +443,19 @@ void PlayerApp::advance_once() {
 
 void PlayerApp::update(float dt) {
     if (runner_ == nullptr) return;
+    // 验证用冻结门控：设 GAL_FREEZE=1 时只把舞台推进到第一句就停住，
+    // 供滤镜开/关两张截图落在同一场景上做对照（否则 Wait 会随时间自动越句，
+    // 两次启动抓到的不是同一画面，暗角/色偏对比就失去意义）。
+    // 不设该环境变量时这段完全不执行，默认演出照常推进。
+    if (!frozen_once_) {
+        if (const char* env = std::getenv("GAL_FREEZE"); env != nullptr && env[0] != '\0'
+            && std::strcmp(env, "0") != 0) {
+            stage_.update(dt);
+            stage_.set_state(&runner_->state());
+            frozen_once_ = true;
+        }
+    }
+    if (frozen_once_) return;
     // 覆盖层/菜单/标题打开时冻结演出：否则开着自动去翻存档，回来剧情已经翻了半页。
     if (title_screen_ || game_menu_open_ || save_overlay_ || backlog_overlay_
         || settings_overlay_ || record_overlay_ || gallery_overlay_) return;

@@ -52,6 +52,16 @@ public:
     void run();
     void shutdown();
 
+    // ---- 验证/截图用跳转入口（配合 gal_player.exe 的 --scene / --goto / --no-title）----
+    // 跳到指定场景 id：初始化 runner（若尚未开局）、把 scene_id_ 指向该场景，
+    // 落到其入口节点并跑到第一个"停"的稳定态。场景不存在时返回 false（已 notify）。
+    // 复用 restore() 的确定性重放路径，与读档走同一套状态复位，不引入第二套逻辑。
+    bool jump_to_scene(const std::string& scene_id);
+    // 跳到当前场景的指定节点（用于验证转场/滤镜/雪在特定节点的效果）。
+    bool goto_node(const std::string& node_id);
+    // 跳过标题门直接进游戏（等价于点「开始新游戏」）；已开局则无操作。
+    void start_without_title();
+
 private:
     void handle_event(const SDL_Event& event, bool* running);
     void update(float dt);
@@ -142,6 +152,8 @@ private:
     // ScreenFilterSettings 注入舞台，用于在真机游戏画面上确认滤镜生效。
     // 不设该环境变量时这段完全不执行，默认行为不变。
     bool filter_enabled_ = false;
+    // 验证用冻结门控标记：GAL_FREEZE=1 时把舞台停在第一句，两张对照截图同一场景。
+    bool frozen_once_ = false;
 
     // 启动先进标题画面（商业 galgame 的基本盘），选「开始/继续」才进入游戏。
     bool title_screen_ = true;

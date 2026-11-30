@@ -58,6 +58,112 @@ namespace {
 using gal::game::snow_model::kDesignHeight;
 using gal::game::snow_model::kDesignWidth;
 using gal::game::snow_model::kNumLayers;
+using gal::game::snow_model::SnowflakeShape;
+using gal::game::snow_model::FlakeStroke;
+using gal::game::snow_model::kFlakeArms;
+using gal::game::snow_model::make_snowflake_strokes;
+
+// 画一个边缘柔和的实心圆（对应 ImDrawList::AddCircleFilled，用于中心芯/光晕/极小雪）。
+static void draw_soft_dot(std::vector<uint8_t>& fb, int kWidth, int kHeight,
+                          float cx, float cy, float radius, int a) {
+    if (a <= 0 || radius <= 0.0f) return;
+    const float soft = radius + 0.75f;               // 软边过渡带
+    int R = int(soft + 1.0f);
+    int minx = int(cx) - R, maxx = int(cx) + R;
+    int miny = int(cy) - R, maxy = int(cy) + R;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= kWidth)  maxx = kWidth - 1;
+    if (maxy >= kHeight) maxy = kHeight - 1;
+    for (int py = miny; py <= maxy; ++py) {
+        for (int px = minx; px <= maxx; ++px) {
+            float d = std::sqrt((float(px) + 0.5f - cx) * (float(px) + 0.5f - cx)
+                              + (float(py) + 0.5f - cy) * (float(py) + 0.5f - cy));
+            if (d >= soft) continue;
+            float u = d / soft;
+            float fall = 1.0f - u * u * (3.0f - 2.0f * u); // 中心实、边缘渐隐
+            int aa = int(float(a) * fall);
+            if (aa <= 0) continue;
+            uint8_t* p = &fb[(size_t(py) * kWidth + px) * 4];
+            p[0] = uint8_t((255 * aa + p[0] * (255 - aa)) / 255);
+            p[1] = uint8_t((255 * aa + p[1] * (255 - aa)) / 255);
+            p[2] = uint8_t((255 * aa + p[2] * (255 - aa)) / 255);
+            p[3] = 255;
+        }
+    }
+}
+
+// 画一条有厚度、边缘柔和的线段（软件光栅化，对应 ImDrawList::AddLine）。
+// 距线段中心越近越实、越靠边越透明（smoothstep 软边），端点圆角由距离场自然给出。
+static void draw_soft_line(std::vector<uint8_t>& fb, int kWidth, int kHeight,
+                           float x0, float y0, float x1, float y1,
+                           float thickness, int a) {
+    if (a <= 0) return;
+    float dx = x1 - x0, dy = y1 - y0;
+    float len2 = dx * dx + dy * dy;
+    if (len2 < 1e-6f) {                       // 退化成点：画一个小软圆
+        draw_soft_dot(fb, kWidth, kHeight, x0, y0, thickness * 0.5f, a);
+        return;
+    }
+    const float half = thickness * 0.5f + 0.75f;     // +0.75 抗锯齿过渡带
+    int R = int(half + 1.0f);
+    int minx = int(std::min(x0, x1)) - R, maxx = int(std::max(x0, x1)) + R;
+    int miny = int(std::min(y0, y1)) - R, maxy = int(std::max(y0, y1)) + R;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= kWidth)  maxx = kWidth - 1;
+    if (maxy >= kHeight) maxy = kHeight - 1;
+    for (int py = miny; py <= maxy; ++py) {
+        for (int px = minx; px <= maxx; ++px) {
+            float qx = float(px) + 0.5f - x0, qy = float(py) + 0.5f - y0;
+            float tt = (qx * dx + qy * dy) / len2;   // 投影参数（clamp 到线段）
+            tt = tt < 0.0f ? 0.0f : (tt > 1.0f ? 1.0f : tt);
+            float nx = x0 + dx * tt, ny = y0 + dy * tt; // 线段上最近点
+            float ex = float(px) + 0.5f - nx, ey = float(py) + 0.5f - ny;
+            float d  = std::sqrt(ex * ex + ey * ey);
+            if (d >= half) continue;
+            float u    = d / half;
+            float fall = 1.0f - u * u * (3.0f - 2.0f * u); // 软边 smoothstep
+            int aa = int(float(a) * fall);
+            if (aa <= 0) continue;
+            uint8_t* p = &fb[(size_t(py) * kWidth + px) * 4];
+            p[0] = uint8_t((255 * aa + p[0] * (255 - aa)) / 255);
+            p[1] = uint8_t((255 * aa + p[1] * (255 - aa)) / 255);
+            p[2] = uint8_t((255 * aa + p[2] * (255 - aa)) / 255);
+            p[3] = 255;
+        }
+    }
+}
+
+// ★ 画一片程序化分形雪花（六瓣辐射 + 枝杈分叉），与 snow_particle.h 的
+//   draw_snowflake 走同一份 make_snowflake_strokes 归一化几何 → 实机 == 离线。
+//   size = 主枝长（像素），rot = 整体旋转，detail = 分叉层级（0 主枝 / 1 +首段 / 2 完整）。
+static void draw_snowflake(std::vector<uint8_t>& fb, int kWidth, int kHeight,
+                           float cx, float cy, float size, float rot,
+                           const SnowflakeShape& flake, int alpha, int detail) {
+    // 极淡外圈光晕：柔化整片雪的硬线条
+    draw_soft_dot(fb, kWidth, kHeight, cx, cy, size * 1.2f,
+                  int(float(alpha) * 0.14f + 0.5f));
+
+    FlakeStroke strokes[kFlakeArms * 5];
+    make_snowflake_strokes(flake, strokes);
+    const float cr = std::cos(rot), sr = std::sin(rot);
+    for (const FlakeStroke& st : strokes) {
+        if (detail == 0 && st.a < 1.0f) continue;
+        if (detail == 1 && st.a < 0.7f) continue;
+        const float x0 = cx + (st.x0 * cr - st.y0 * sr) * size;
+        const float y0 = cy + (st.x0 * sr + st.y0 * cr) * size;
+        const float x1 = cx + (st.x1 * cr - st.y1 * sr) * size;
+        const float y1 = cy + (st.x1 * sr + st.y1 * cr) * size;
+        const float th = size * (st.a >= 1.0f ? 0.17f
+                               : st.a >= 0.7f ? 0.12f : 0.08f);
+        draw_soft_line(fb, kWidth, kHeight, x0, y0, x1, y1, th,
+                       int(float(alpha) * st.a + 0.5f));
+    }
+    // 中心芯
+    draw_soft_dot(fb, kWidth, kHeight, cx, cy, size * flake.core_r,
+                  int(float(alpha) * 0.95f + 0.5f));
+}
 
 static void render_frame(std::vector<uint8_t>& fb, const std::vector<Particle>& ps,
                          float t) {
@@ -76,40 +182,29 @@ static void render_frame(std::vector<uint8_t>& fb, const std::vector<Particle>& 
         }
     }
     // 远 → 近绘制，近景覆盖远景，制造景深
+    // 三层景深决定雪花细节层级：远景小→只画主枝（省算力、更朦胧），
+    // 中景→主枝+第一段分叉，近景大→完整分形结构（两段分叉）。层级是 layer 的
+    // 静态函数，与 t 无关，不影响确定性。
+    static const int kLayerDetail[kNumLayers] = { 0, 1, 2 };
     for (int L = 0; L < kNumLayers; ++L) {
         for (const Particle& p : ps) {
             if (p.layer != L) continue;
             ScreenPos s = evaluate(p, t);
-            int cx = int(s.x + 0.5f), cy = int(s.y + 0.5f);
-            // 柔和羽化旋转椭圆：半径取两半轴较大者做包围，逐像素按归一化椭圆距离
-            // 计算软边 alpha（越靠边越透明），形状/旋转来自 evaluate 的确定性输出。
-            float rad = std::max(1.0f, s.size);
-            float ax = s.shape_ax, ay = s.shape_ay;         // 椭圆两半轴（相对 size）
-            float cs = std::cos(s.rot), sn = std::sin(s.rot);
-            int R = int(rad * std::max(ax, ay) + 0.5f);
+            float cx = s.x, cy = s.y;
             int a = int(s.alpha * 255.f + 0.5f);
-            for (int dy = -R; dy <= R; ++dy) {
-                for (int dx = -R; dx <= R; ++dx) {
-                    int X = cx + dx, Y = cy + dy;
-                    if (X < 0 || X >= kWidth || Y < 0 || Y >= kHeight) continue;
-                    // 逆旋转到椭圆局部坐标，再按半轴归一化
-                    float lx =  float(dx) * cs + float(dy) * sn;
-                    float ly = -float(dx) * sn + float(dy) * cs;
-                    float ex = lx / (rad * ax), ey = ly / (rad * ay);
-                    float d2 = ex * ex + ey * ey;             // 1.0 = 椭圆边缘
-                    if (d2 > 1.0f) continue;
-                    float d = std::sqrt(d2);
-                    // 边缘柔和：核心实、外缘渐隐（软边羽化，非硬边圆）
-                    float fall = 1.0f - 0.85f * d * d * (3.0f - 2.0f * d);
-                    int aa = int(a * fall);
-                    if (aa <= 0) continue;
-                    uint8_t* px = &fb[(size_t(Y) * kWidth + X) * 4];
-                    // 白雪 + source-over alpha 混合
-                    px[0] = uint8_t((255 * aa + px[0] * (255 - aa)) / 255);
-                    px[1] = uint8_t((255 * aa + px[1] * (255 - aa)) / 255);
-                    px[2] = uint8_t((255 * aa + px[2] * (255 - aa)) / 255);
-                    px[3] = 255;
-                }
+            if (a <= 0) continue;
+            // 主枝长（像素）= size × shape_ax/ay 比例（近大远小 + 形状个性）
+            float size = s.size * 0.5f * (s.shape_ax + s.shape_ay);
+            if (size >= 2.0f) {
+                draw_snowflake(fb, kWidth, kHeight, cx, cy, size, s.rot, p.flake,
+                               a, kLayerDetail[L]);
+            } else if (size >= 1.2f) {
+                draw_snowflake(fb, kWidth, kHeight, cx, cy, size, s.rot, p.flake,
+                               a, 0);
+            } else if (size >= 0.7f) {
+                draw_soft_dot(fb, kWidth, kHeight, cx, cy, size, a); // 很小：柔和圆点
+            } else {
+                draw_soft_dot(fb, kWidth, kHeight, cx, cy, 0.8f, a); // 极小：保底可见
             }
         }
     }

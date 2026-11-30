@@ -5,6 +5,10 @@
 //   gal_player.exe my_story.gal.json        # 指定工程文件
 //   gal_player.exe --project a.json         # 显式参数
 //   gal_player.exe --dump-project out.json  # 写出内置示例工程（供导出脚本首次使用）
+// 验证/截图用（不传时行为与之前完全一致）：
+//   gal_player.exe --scene main             # 跳到指定场景 id（不用从第一幕点）
+//   gal_player.exe --goto node_01           # 进游戏后跳到指定节点
+//   gal_player.exe --no-title               # 跳过标题门直接进游戏
 
 #include "gal/ir/ir_document.h"
 #include "gal/player/player_app.h"
@@ -14,12 +18,21 @@
 int main(int argc, char** argv) {
     std::string project_path = "project.gal.json";
     std::string dump_path;
+    std::string scene_arg;   // --scene <id>：跳到指定场景
+    std::string goto_arg;    // --goto <node_id>：进游戏后跳到指定节点
+    bool no_title = false;   // --no-title：跳过标题门直接进游戏
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--project" && i + 1 < argc) {
             project_path = argv[++i];
         } else if (arg == "--dump-project" && i + 1 < argc) {
             dump_path = argv[++i];
+        } else if (arg == "--scene" && i + 1 < argc) {
+            scene_arg = argv[++i];
+        } else if (arg == "--goto" && i + 1 < argc) {
+            goto_arg = argv[++i];
+        } else if (arg == "--no-title") {
+            no_title = true;
         } else if (!arg.empty() && arg[0] != '-') {
             project_path = arg;
         }
@@ -36,6 +49,16 @@ int main(int argc, char** argv) {
 
     gal::player::PlayerApp app;
     if (!app.initialize(project_path)) return 1;
+    // 验证/截图跳转：只在命令行显式传了对应参数时才执行，否则默认行为不变。
+    // 顺序：--scene 跳场景 -> --goto 跳节点。两者都会在尚未开局时自行 new_game()
+    // （等价于点「开始新游戏」，复用 GAL_AUTOSTART 的入口），因此无需单独的
+    // --no-title 分支；沙箱无法注入鼠标时用它跳过标题门。--no-title 单独使用时
+    // 也直接进游戏。
+    if (no_title && scene_arg.empty() && goto_arg.empty()) {
+        app.start_without_title(); // 仅 --no-title：跳过标题门直接进游戏
+    }
+    if (!scene_arg.empty() && !app.jump_to_scene(scene_arg)) return 1;
+    if (!goto_arg.empty() && !app.goto_node(goto_arg)) return 1;
     app.run();
     app.shutdown();
     return 0;
