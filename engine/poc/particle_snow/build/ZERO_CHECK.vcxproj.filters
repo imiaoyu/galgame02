@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="G:\code\galgame02\engine\poc\particle_snow\build\CMakeFiles\7fe9d2c70babbe3d6c2239871231af6a\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{9222AC12-814B-3053-8109-F599938ABF14}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

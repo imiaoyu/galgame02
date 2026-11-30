@@ -1,0 +1,50 @@
+// app.rc.in —— Windows 版本信息 + 图标资源模板（由 CMake configure_file 生成 app.rc）
+//
+// 版本号单一真相源：FileVersion / ProductVersion 全部由 CMake 的 PROJECT_VERSION
+// 通过下面几个 @VAR@ 占位符注入，本文件里不写死任何版本数字，避免两处不一致。
+//
+// 编码说明：本模板与生成的 app.rc 全部为纯 ASCII / 英文，规避 rc.exe 在中文
+// Windows 上的代码页歧义（不依赖 BOM 或 code_page）。FileDescription 用英文，
+// 右键属性→详细信息同样可见；如需中文名可自行加 BOM + code_page(65001)。
+
+#include <winver.h>
+
+// 图标资源：让 exe 在资源管理器 / 任务栏 / 窗口标题栏显示应用图标，而不是默认图标。
+// 路径由 CMake 注入（绝对路径，正斜杠），指向仓库固定位置 resources/app.ico。
+// 该路径不含中文，避免 rc.exe 解析非 ASCII 路径时出问题。
+// rc.exe 遇到 ICON 资源会自动生成 RT_GROUP_ICON，无需手写 GROUP_ICON。
+1 ICON "@GAL_RC_ICON_PATH@"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    @GAL_RC_VERSION_CSV@
+ PRODUCTVERSION @GAL_RC_VERSION_CSV@
+ FILEFLAGSMASK  0x3fL
+#ifdef _DEBUG
+ FILEFLAGS      VS_FF_DEBUG
+#else
+ FILEFLAGS      0x0L
+#endif
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // 040904b0 = 美式英语 + Unicode 码页
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "@GAL_RC_COMPANY_NAME@"
+            VALUE "FileDescription",  "@GAL_RC_FILE_DESCRIPTION@"
+            VALUE "FileVersion",      "@GAL_RC_VERSION@"
+            VALUE "InternalName",     "@GAL_RC_TARGET@"
+            VALUE "LegalCopyright",   "@GAL_RC_COPYRIGHT@"
+            VALUE "OriginalFilename", "@GAL_RC_ORIG_FILENAME@"
+            VALUE "ProductName",      "@GAL_RC_PRODUCT_NAME@"
+            VALUE "ProductVersion",   "@GAL_RC_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

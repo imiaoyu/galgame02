@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>确定性雪粒子 PoC · 三个时刻对比</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  figure { margin: 0; }
+  img { width: 400px; height: 225px; display: block; border: 1px solid #444; }
+  figcaption { font-size: 13px; margin-top: 4px; color: #bbb; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 1240px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>确定性下雪粒子 PoC · 三个时刻（t = 0 / 1 / 2 秒）</h1>
+  <p class="sub">位置 = f(time, seed) 解析函数驱动，无跨帧累积状态 → 任意时刻可直接代入，存档/回看/快进可精确复现。</p>
+  <div class="row">
+    <figure>
+      <img src="snow_t0.png" alt="t=0">
+      <figcaption>t = 0 s</figcaption>
+    </figure>
+    <figure>
+      <img src="snow_t1.png" alt="t=1">
+      <figcaption>t = 1 s</figcaption>
+    </figure>
+    <figure>
+      <img src="snow_t2.png" alt="t=2">
+      <figcaption>t = 2 s</figcaption>
+    </figure>
+  </div>
+  <p class="note">
+    三层景深：远景（小·淡·慢）→ 近景（大·实·快）。<br>
+    三张图 MD5 两两不同 → 证明雪花随时间移动；同一 t 重新计算结果逐字节一致 → 可复现。<br>
+    当前为 CPU 软件光栅化的离线验证（证明"确定性数学正确 + 视觉可见"），未接 GPU instancing / ImGui 实时窗口。
+  </p>
+</body>
+</html>

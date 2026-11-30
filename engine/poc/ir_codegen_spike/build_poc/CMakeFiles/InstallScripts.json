@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"G:/code/galgame02/engine/poc/ir_codegen_spike/build_poc/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

@@ -1,0 +1,1050 @@
+#include "gal/editor/ui_imgui/node_graph_panel.h"
+
+#include "gal/editor/core/action_commands.h"
+#include "gal/editor/core/node_commands.h"
+#include "gal/editor/core/scene_ops.h"
+#include "gal/editor/ui_imgui/node_link_edit.h"
+#include "gal/ir/references.h"
+#include "gal/util/action_meta.h"
+#include "gal/util/color_util.h"
+
+#include "imgui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <tuple>
+#include <unordered_set>
+#include <utility>
+
+namespace gal::editor::ui_imgui {
+namespace {
+
+constexpr float kNodeWidth = 200.0f;
+constexpr float kNodeHeight = 64.0f;
+constexpr float kTitleHeight = 24.0f;
+constexpr float kZoomMin = 0.4f;
+constexpr float kZoomMax = 2.0f;
+
+constexpr const char* kContextPopup = "node_graph_context_menu";
+constexpr const char* kNewNodePopup = "node_graph_new_node_menu";
+constexpr const char* kLinkTargetPopup = "node_graph_link_target_menu";
+
+// 危险操作统一用红色文字提示（不依赖主题，保证"删除"始终醒目）。
+const ImVec4 kDangerColor(1.0f, 0.40f, 0.40f, 1.0f);
+
+// Theme 的 0xRRGGBBAA -> ImDrawList 的 IM_COL32，统一走 color_util。
+ImU32 to_imgui_color(std::uint32_t rgba) {
+    return gal::util::theme_to_imcol32(rgba);
+}
+
+// 引用类别 -> 连线颜色。业务语义只由 ir::for_each_node_ref 决定，这里只挑颜色。
+ImU32 link_color(const gal::ui::Theme& theme, gal::ir::NodeRefKind kind) {
+    switch (kind) {
+        case gal::ir::NodeRefKind::Jump:
+            return to_imgui_color(theme.color(gal::ui::ThemeColor::LinkDefault));
+        case gal::ir::NodeRefKind::BranchTrue:
+            return to_imgui_color(theme.color(gal::ui::ThemeColor::SuccessFg));
+        case gal::ir::NodeRefKind::BranchFalse:
+            return to_imgui_color(theme.color(gal::ui::ThemeColor::DangerFg));
+        case gal::ir::NodeRefKind::Choice:
+            return to_imgui_color(theme.color(gal::ui::ThemeColor::InfoFg));
+    }
+    return to_imgui_color(theme.color(gal::ui::ThemeColor::LinkDefault));
+}
+
+void dispatch_add_node(gal::ir::Scene* scene, core::AppContext& context, gal::ir::ActionType type,
+                       float editor_x, float editor_y) {
+    if (scene == nullptr) return;
+    gal::ir::Node node = core::make_node(type, *scene, editor_x, editor_y);
+    context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(node),
+                                                                    &context.selection));
+}
+
+void dispatch_duplicate_node(gal::ir::Scene& scene, std::size_t index, core::AppContext& context) {
+    if (index >= scene.nodes.size()) return;
+    gal::ir::Node copy = scene.nodes[index];
+    copy.id = core::next_node_id(scene);
+    copy.title += " 副本";
+    copy.editor_x += 48.0f;
+    copy.editor_y += 48.0f;
+    context.commands.dispatch(std::make_unique<core::AddNodeCommand>(&scene, std::move(copy),
+                                                                    &context.selection));
+}
+
+// 新增节点菜单：直接遍历 action_meta，新增 ActionType 时这里自动跟上。
+void draw_new_node_items(gal::ir::Scene* scene, core::AppContext& context,
+                         float editor_x, float editor_y) {
+    for (const gal::ir::ActionMetaEntry& entry : gal::ir::kActionMeta) {
+        if (ImGui::MenuItem(entry.label_zh)) {
+            dispatch_add_node(scene, context, entry.type, editor_x, editor_y);
+        }
+    }
+}
+
+// 把一条已确定的连线写回 IR：语义（写哪个字段）由 NodeOutPort 决定，
+// 落地走 SetActionFieldCommand / SetChoiceFieldCommand，经 CommandBus 可撤销。
+void commit_node_link(core::AppContext& context, gal::ir::Scene& scene, int src, int dst,
+                      const gal::editor::ui_imgui::NodeOutPort& slot) {
+    if (src < 0 || dst < 0 || src == dst) return;
+    if (static_cast<std::size_t>(dst) >= scene.nodes.size()) return;
+    gal::editor::ui_imgui::dispatch_node_link_target(
+        context.commands, &scene, scene.nodes[static_cast<std::size_t>(src)].id, slot,
+        scene.nodes[static_cast<std::size_t>(dst)].id);
+}
+
+// 源节点没有可跳转指令（纯 Say 等）时：自动补一条默认 Jump 再连到目标。
+// 分两步走命令——先 AppendActionCommand 插入空 Jump（插在收口指令之前，运行时才执行得到），
+// 再 SetActionFieldCommand 写 target_node。两步都可撤销；连撤销会一并删掉这条 Jump。
+void append_jump_and_link(core::AppContext& context, gal::ir::Scene& scene, std::size_t src,
+                          std::size_t dst) {
+    if (src >= scene.nodes.size() || dst >= scene.nodes.size() || src == dst) return;
+    const gal::ir::Node& node = scene.nodes[src];
+    gal::ir::Action jump = gal::editor::ui_imgui::auto_append_jump_action();
+    const std::size_t pos = core::action_append_position(node);
+    const std::string node_id = node.id;
+    if (!context.commands.dispatch(
+            std::make_unique<core::AppendActionCommand>(&scene, node_id, jump, pos))) {
+        return;
+    }
+    gal::editor::ui_imgui::NodeOutPort slot;
+    slot.action_index = pos;
+    slot.kind = gal::ir::NodeRefKind::Jump;
+    gal::editor::ui_imgui::dispatch_node_link_target(
+        context.commands, &scene, node_id, slot, scene.nodes[dst].id);
+}
+
+} // namespace
+
+NodeGraphPanel::NodeGraphPanel(gal::ir::Project* project) : project_(project) {}
+
+gal::ir::Scene* NodeGraphPanel::current_scene(const core::AppContext& context) const {
+    if (project_ == nullptr) return nullptr;
+    return core::active_scene(*project_, context);
+}
+
+void NodeGraphPanel::add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type) {
+    gal::ir::Scene* scene = current_scene(context);
+    if (scene == nullptr) return;
+    if (canvas_w_ <= 1.0f || canvas_h_ <= 1.0f) {
+        dispatch_add_node(scene, context, type, 0.0f, 0.0f);
+        return;
+    }
+    // 视图中心 -> 世界坐标：screen = origin + (editor + pan) * zoom
+    const float editor_x = canvas_w_ * 0.5f / zoom_ - pan_x_ - kNodeWidth * 0.5f;
+    const float editor_y = canvas_h_ * 0.5f / zoom_ - pan_y_ - kNodeHeight * 0.5f;
+    dispatch_add_node(scene, context, type, editor_x, editor_y);
+}
+
+void NodeGraphPanel::draw(core::AppContext& context) {
+    gal::ir::Scene* scene = current_scene(context);
+
+    // ---- 工具条：场景 / 新增 / 缩放 ----
+    // 窄窗口自适应：按可用宽度决定是否换行，不写死像素。工具栏是纵向流式布局，
+    // 画布紧随其后用 GetContentRegionAvail() 取剩余高度，多占一行只压缩画布。
+    const float toolbar_w = ImGui::GetContentRegionAvail().x;
+    float line_w = 0.0f;
+    auto ensure_fit = [&](float item_w) {
+        if (line_w > 0.0f && line_w + item_w > toolbar_w) {
+            ImGui::NewLine();
+            line_w = 0.0f;
+        }
+    };
+
+    ImGui::AlignTextToFramePadding();
+    if (scene != nullptr) {
+        const char* scene_label = scene->title.empty() ? scene->id.c_str() : scene->title.c_str();
+        const float title_w = ImGui::CalcTextSize(scene_label).x;
+        ensure_fit(title_w);
+        ImGui::TextUnformatted(scene_label);
+        line_w += title_w;
+
+        char count_buf[48];
+        std::snprintf(count_buf, sizeof(count_buf), "(%zu 个节点)", scene->nodes.size());
+        const float count_w = ImGui::CalcTextSize(count_buf).x;
+        ensure_fit(count_w);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", count_buf);
+        line_w += count_w;
+    } else {
+        const char* empty_label = "没有可编辑的场景";
+        const float empty_w = ImGui::CalcTextSize(empty_label).x;
+        ensure_fit(empty_w);
+        ImGui::TextDisabled("%s", empty_label);
+        line_w += empty_w;
+    }
+
+    auto toolbar_button = [&](const char* label) -> bool {
+        const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        ensure_fit(w);
+        ImGui::SameLine();
+        line_w += w;
+        return ImGui::Button(label);
+    };
+
+    if (toolbar_button("+ 新增节点")) ImGui::OpenPopup(kNewNodePopup);
+    if (ImGui::BeginPopup(kNewNodePopup)) {
+        draw_new_node_items(scene, context, 0.0f, 0.0f);
+        ImGui::EndPopup();
+    }
+
+    if (toolbar_button("重置视图")) {
+        pan_x_ = 0.0f;
+        pan_y_ = 0.0f;
+        zoom_ = 1.0f;
+    }
+
+    char zoom_buf[32];
+    std::snprintf(zoom_buf, sizeof(zoom_buf), "缩放 %d%%",
+                  static_cast<int>(zoom_ * 100.0f + 0.5f));
+    const float zoom_w = ImGui::CalcTextSize(zoom_buf).x;
+    ensure_fit(zoom_w);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", zoom_buf);
+    line_w += zoom_w;
+
+    // 处理外部聚焦请求（工程树双击 / 校验面板点击）：把节点居中并选中。
+    if (focus_request_ > 0 && scene != nullptr && project_ != nullptr) {
+        const std::size_t index = static_cast<std::size_t>(focus_request_ - 1);
+        if (index < scene->nodes.size()) {
+            const gal::ir::Node& node = scene->nodes[index];
+            const ImVec2 view = ImGui::GetContentRegionAvail();
+            if (view.x > 1.0f && view.y > 1.0f) {
+                pan_x_ = view.x * 0.5f / zoom_ - (node.editor_x + kNodeWidth * 0.5f);
+                pan_y_ = view.y * 0.5f / zoom_ - (node.editor_y + kNodeHeight * 0.5f);
+            }
+            // 按 node_id 选中，与工程树 / 校验面板同一口径；下标在增删后会漂，id 不会。
+            core::select_node(*project_, context, scene->id, node.id);
+        }
+        focus_request_ = 0;
+    }
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (avail.x <= 1.0f || avail.y <= 1.0f) {
+        return;
+    }
+    canvas_w_ = avail.x;
+    canvas_h_ = avail.y;
+
+    // ---- 多选选中态：把选区 EntityId 解析回 node_id 集合 ----
+    // 存储口径仍是 SelectionModel 的 EntityId（下标 + 1），但绘制 / 命中判定一律先换算成
+    // node_id 再比对，和单选时的 core::selected_node_id() 完全一致：节点增删 / 撤销让下标
+    // 漂移后，高亮仍然套在同一个节点上，不会串到别的节点。
+    std::unordered_set<std::string> selected_ids;
+    if (scene != nullptr) {
+        for (core::EntityId id : context.selection.ids()) {
+            std::size_t index = 0;
+            if (core::entity_to_node_index(id, &index) && index < scene->nodes.size()) {
+                selected_ids.insert(scene->nodes[index].id);
+            }
+        }
+    }
+
+    // 选区 -> 当前 scene.nodes 下标（批量删除 / 批量拖动用）。
+    // 按 node_id 反查而不是直接信任 EntityId：即使选区存的是旧下标，也只会命中
+    // "现在仍然存在的那些节点"，不会误删 / 误拖到别的节点上。
+    const auto collect_selected_indices = [&]() -> std::vector<std::size_t> {
+        std::vector<std::size_t> out;
+        if (scene == nullptr) return out;
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            if (selected_ids.count(scene->nodes[i].id) != 0) out.push_back(i);
+        }
+        return out;
+    };
+
+    // 批量删除：先统计"仍留在场景里的节点"指向待删节点的引用数。
+    // 没有悬空引用就直接走复合命令（一条历史）；有则挂起等用户确认清不清引用。
+    const auto commit_batch_delete = [&](bool clear_refs) {
+        if (scene == nullptr || batch_delete_indices_.empty()) {
+            batch_delete_pending_ = false;
+            batch_delete_indices_.clear();
+            return;
+        }
+        const bool ok = context.commands.dispatch(std::make_unique<core::RemoveNodesCommand>(
+            scene, batch_delete_indices_, &context.selection, clear_refs));
+        batch_delete_pending_ = false;
+        batch_delete_indices_.clear();
+        confirm_delete_ = false;
+        context_node_ = -1;
+        if (ok) ImGui::CloseCurrentPopup();
+    };
+    const auto begin_batch_delete = [&](const std::vector<std::size_t>& indices) {
+        if (scene == nullptr || indices.empty()) return;
+        int refs = 0;
+        for (std::size_t index : indices) {
+            refs += gal::ir::count_references(*scene, scene->nodes[index].id,
+                                              static_cast<int>(index));
+        }
+        batch_delete_indices_ = indices;
+        batch_delete_ref_count_ = refs;
+        if (refs > 0) {
+            batch_delete_pending_ = true;
+        } else {
+            commit_batch_delete(false);
+        }
+    };
+
+    // InvisibleButton 占据整块可用区域并捕获输入；绘制区域由调用前的 cursor 记录。
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##node_graph_canvas", avail);
+    const bool hovered = ImGui::IsItemHovered();
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 canvas_min = origin;
+    const ImVec2 canvas_max(origin.x + avail.x, origin.y + avail.y);
+    dl->PushClipRect(canvas_min, canvas_max, true);
+
+    const gal::ui::Theme& theme = context.theme;
+    const ImU32 bg_color = to_imgui_color(theme.color(gal::ui::ThemeColor::BgSurface));
+    dl->AddRectFilled(canvas_min, canvas_max, bg_color);
+
+    // 浅色网格：跟随平移/缩放，按画布坐标每 50 单位一条线
+    const ImU32 grid_raw = to_imgui_color(theme.color(gal::ui::ThemeColor::GridLine));
+    const ImU32 grid_color = (grid_raw & 0x00FFFFFFu) | (48u << 24);
+    const float gstep = 50.0f;
+    const float gx0 = std::floor(-pan_x_ / gstep) * gstep;
+    const float gy0 = std::floor(-pan_y_ / gstep) * gstep;
+    for (float gx = gx0; gx + pan_x_ < avail.x / zoom_; gx += gstep) {
+        const float sx = origin.x + (gx + pan_x_) * zoom_;
+        if (sx > canvas_max.x) break;
+        dl->AddLine(ImVec2(sx, canvas_min.y), ImVec2(sx, canvas_max.y), grid_color, 1.0f);
+    }
+    for (float gy = gy0; gy + pan_y_ < avail.y / zoom_; gy += gstep) {
+        const float sy = origin.y + (gy + pan_y_) * zoom_;
+        if (sy > canvas_max.y) break;
+        dl->AddLine(ImVec2(canvas_min.x, sy), ImVec2(canvas_max.x, sy), grid_color, 1.0f);
+    }
+
+    const ImU32 hint_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary));
+    const auto draw_hint = [&](const char* text, float y) {
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                    ImVec2(canvas_min.x + 10.0f, y), hint_color, text);
+    };
+
+    const bool has_nodes = scene != nullptr && !scene->nodes.empty();
+    if (!has_nodes) {
+        draw_hint(scene == nullptr ? "未载入场景：节点图为空"
+                                   : "节点图为空：在空白处右键新增节点",
+                  canvas_min.y + 8.0f);
+    }
+
+    // 单个节点在屏幕上的矩形：临时拖拽偏移作用于本次拖拽组（多选时整组一起动）。
+    const auto node_rect = [&](std::size_t i) -> std::pair<ImVec2, ImVec2> {
+        const gal::ir::Node& node = scene->nodes[i];
+        const bool dragged =
+            std::find(drag_group_.begin(), drag_group_.end(), i) != drag_group_.end();
+        const float dx = node.editor_x + (dragged ? drag_off_x_ : 0.0f);
+        const float dy = node.editor_y + (dragged ? drag_off_y_ : 0.0f);
+        const ImVec2 mn(origin.x + (dx + pan_x_) * zoom_,
+                        origin.y + (dy + pan_y_) * zoom_);
+        return {mn, ImVec2(mn.x + kNodeWidth * zoom_, mn.y + kNodeHeight * zoom_)};
+    };
+
+    const auto find_target = [&](const std::string& node_id) -> int {
+        if (node_id.empty() || scene == nullptr) return -1;
+        for (std::size_t j = 0; j < scene->nodes.size(); ++j) {
+            if (scene->nodes[j].id == node_id) return static_cast<int>(j);
+        }
+        return -1;
+    };
+
+    // ---- 连线端口几何（端口只是交互热区，不改变节点本体绘制）----
+    // 输出端口在节点右边（每条可跳转引用一个），输入端口在左边居中（收，不区分来源）。
+    constexpr float kPortRadius = 7.0f;   // 交互热区半径（屏幕像素，不随缩放）
+    constexpr float kPortHitRadius = 11.0f;
+
+    // 每个节点的输出端口列表：纯 Say 等没有可跳转字段时为空，画布退回"默认出口"。
+    std::vector<std::vector<gal::editor::ui_imgui::NodeOutPort>> out_slots_cache;
+    if (has_nodes) {
+        out_slots_cache.reserve(scene->nodes.size());
+        for (const gal::ir::Node& node : scene->nodes) {
+            out_slots_cache.push_back(gal::editor::ui_imgui::out_slots(node));
+        }
+    }
+    const auto slot_count = [&](std::size_t i) {
+        const std::size_t n = out_slots_cache[i].size();
+        return n == 0 ? std::size_t{1} : n; // 无引用节点也画一个"默认出口"
+    };
+    // 第 slot 个输出端口（含默认出口）在屏幕上的位置。
+    const auto out_port_pos = [&](std::size_t i, std::size_t slot) -> ImVec2 {
+        const auto rect = node_rect(i);
+        const std::size_t count = slot_count(i);
+        const float body_h = (rect.second.y - kTitleHeight * zoom_) - rect.first.y;
+        const float y = rect.first.y + kTitleHeight * zoom_ +
+                        body_h * (static_cast<float>(slot) + 1.0f) /
+                            (static_cast<float>(count) + 1.0f);
+        return ImVec2(rect.second.x, y);
+    };
+    // 输入端口：节点左边居中。
+    const auto in_port_pos = [&](std::size_t i) -> ImVec2 {
+        const auto rect = node_rect(i);
+        return ImVec2(rect.first.x, (rect.first.y + rect.second.y) * 0.5f);
+    };
+    // 鼠标悬停的端口：返回 (节点下标, 出口下标, 是否输入口)；没命中返回 false。
+    const auto hit_port = [&](const ImVec2& mouse) -> std::tuple<int, std::size_t, bool> {
+        if (!has_nodes) return {-1, std::size_t{0}, false};
+        for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            for (std::size_t s = 0; s < slot_count(idx); ++s) {
+                const ImVec2 p = out_port_pos(idx, s);
+                const float dx = mouse.x - p.x;
+                const float dy = mouse.y - p.y;
+                if (dx * dx + dy * dy <= kPortHitRadius * kPortHitRadius) return {i, s, false};
+            }
+            const ImVec2 in = in_port_pos(idx);
+            const float dx = mouse.x - in.x;
+            const float dy = mouse.y - in.y;
+            if (dx * dx + dy * dy <= kPortHitRadius * kPortHitRadius) return {i, std::size_t{0}, true};
+        }
+        return {-1, std::size_t{0}, false};
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+    const bool space_down = ImGui::IsKeyDown(ImGuiKey_Space);
+
+    // ---- 输入处理 ----
+    if (panning_) {
+        pan_x_ += io.MouseDelta.x;
+        pan_y_ += io.MouseDelta.y;
+        if (right_panning_) {
+            // 累计"按住期间"的位移：防止拖出去又拖回原点（净位移≈0）被误判成点击弹菜单。
+            right_drag_sq_ += io.MouseDelta.x * io.MouseDelta.x + io.MouseDelta.y * io.MouseDelta.y;
+        }
+        const bool still_middle = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+        const bool still_space_left = space_down && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        const bool still_right = right_panning_ && ImGui::IsMouseDown(ImGuiMouseButton_Right);
+        if (!still_middle && !still_space_left && !still_right) {
+            panning_ = false;
+            right_maybe_pan_ = false; // 平移结束后不再处于待定状态
+        }
+    } else if (right_maybe_pan_) {
+        // 右键待定判定：只有右键仍按着才可能转平移。右键已松开（短按弹菜单那一下）
+        // 必须立刻清掉待定状态，否则随后的鼠标移动会被误判成拖动 → 画布乱移。
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            right_maybe_pan_ = false;
+        } else {
+            const float mdx = io.MousePos.x - right_press_x_;
+            const float mdy = io.MousePos.y - right_press_y_;
+            const bool moved = (mdx * mdx + mdy * mdy) > 36.0f; // > 6px 视为拖动
+            if (moved) {
+                right_maybe_pan_ = false;
+                right_panning_ = true;
+                panning_ = true;
+            }
+        }
+    } else if (drag_node_ >= 0) {
+        // 拖拽过程中只累加临时偏移，不碰 IR；释放时一次性提交移动命令（整组一条历史）。
+        drag_off_x_ += io.MouseDelta.x / zoom_;
+        drag_off_y_ += io.MouseDelta.y / zoom_;
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            if (scene != nullptr && (drag_off_x_ != 0.0f || drag_off_y_ != 0.0f)) {
+                // 只提交仍然有效的下标：拖拽期间不会增删节点，这里纯防御。
+                std::vector<std::size_t> group;
+                for (std::size_t index : drag_group_) {
+                    if (index < scene->nodes.size()) group.push_back(index);
+                }
+                if (group.size() == 1) {
+                    context.commands.dispatch(std::make_unique<core::MoveNodeCommand>(
+                        scene, group.front(), drag_off_x_, drag_off_y_));
+                } else if (group.size() > 1) {
+                    context.commands.dispatch(std::make_unique<core::MoveNodesCommand>(
+                        scene, std::move(group), drag_off_x_, drag_off_y_));
+                }
+            }
+            drag_node_ = -1;
+            drag_group_.clear();
+            drag_off_x_ = 0.0f;
+            drag_off_y_ = 0.0f;
+        }
+    } else if (link_dragging_) {
+        // 连线拖拽：只更新跟随光标的临时端点；松手时落点决定目标节点。
+        link_drag_mx_ = io.MousePos.x;
+        link_drag_my_ = io.MousePos.y;
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            const auto drop = hit_port(io.MousePos);
+            int drop_node = std::get<0>(drop);
+            if (drop_node < 0) {
+                // 没落在端口上：退一步看是否落在某个节点本体上（更容易命中）。
+                for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    const auto rect = node_rect(static_cast<std::size_t>(i));
+                    if (io.MousePos.x >= rect.first.x && io.MousePos.x <= rect.second.x &&
+                        io.MousePos.y >= rect.first.y && io.MousePos.y <= rect.second.y) {
+                        drop_node = i;
+                        break;
+                    }
+                }
+            }
+            if (drop_node >= 0 && scene != nullptr) {
+                const bool from_input = link_drag_from_input_;
+                const int src = from_input ? drop_node : link_drag_node_;
+                const int dst = from_input ? link_drag_node_ : drop_node;
+                const bool self_link = src == dst;
+                if (!self_link) {
+                    // from_input=false：拖拽从源节点输出口发起，out_slot 是源上的出口序号。
+                    // from_input=true ：拖拽从目标节点输入口反向发起，落在源节点上时
+                    // 命中的是源的某个输出口，out_slot 取落点的出口序号。
+                    const std::size_t out_slot = from_input ? std::get<1>(drop)
+                                                            : link_drag_slot_;
+                    const std::vector<gal::editor::ui_imgui::NodeOutPort>& slots =
+                        out_slots_cache[static_cast<std::size_t>(src)];
+                    if (out_slot < slots.size() && slots.size() > 1) {
+                        // 多个出口（多选项 / 条件真假）：先记住这次拖拽，稍后弹菜单让作者挑。
+                        pending_link_.emplace(src, dst, out_slot, from_input, true);
+                    } else if (out_slot < slots.size()) {
+                        commit_node_link(context, *scene, src, dst, slots[out_slot]);
+                    } else if (!from_input) {
+                        // 源节点没有可跳转指令（纯 Say 等）：自动补一条默认 Jump 再连。
+                        append_jump_and_link(context, *scene, static_cast<std::size_t>(src),
+                                             static_cast<std::size_t>(dst));
+                    }
+                }
+            }
+            link_dragging_ = false;
+            link_drag_node_ = -1;
+            link_drag_from_input_ = false;
+            link_drag_slot_ = 0;
+        }
+    } else if (marquee_active_) {
+        // 框选拖拽：只更新终点；松开时按相交规则落选区。
+        // 中途按下右键 / 中键（去平移或弹菜单）就取消本次框选，避免残留半截选框。
+        if (scene == nullptr || ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+            ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            marquee_active_ = false;
+        } else {
+            marquee_end_x_ = io.MousePos.x;
+            marquee_end_y_ = io.MousePos.y;
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                const ImVec2 lo(std::min(marquee_start_x_, marquee_end_x_),
+                                std::min(marquee_start_y_, marquee_end_y_));
+                const ImVec2 hi(std::max(marquee_start_x_, marquee_end_x_),
+                                std::max(marquee_start_y_, marquee_end_y_));
+                marquee_active_ = false;
+                const bool additive = io.KeyShift || io.KeyCtrl;
+                // 位移小于阈值视为"点击空白"：无修饰键时清空选区（与 Esc 一致）。
+                if (hi.x - lo.x <= 2.0f && hi.y - lo.y <= 2.0f) {
+                    if (!additive) context.selection.clear();
+                } else {
+                    // 相交即选中：节点矩形只要碰到框（含部分压线）就算命中，
+                    // 比"完全包含在框内"更友好，大框扫过边缘节点也不会漏。
+                    std::vector<core::EntityId> hits;
+                    for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+                        const auto rect = node_rect(i);
+                        const bool intersect = rect.first.x <= hi.x && rect.second.x >= lo.x &&
+                                                rect.first.y <= hi.y && rect.second.y >= lo.y;
+                        if (intersect) hits.push_back(core::node_entity(i));
+                    }
+                    if (additive) {
+                        // Shift / Ctrl + 框选：在现有选区上并集去重（加选）。
+                        std::vector<core::EntityId> merged = context.selection.ids();
+                        for (core::EntityId id : hits) {
+                            if (std::find(merged.begin(), merged.end(), id) == merged.end()) {
+                                merged.push_back(id);
+                            }
+                        }
+                        context.selection.set_many(std::move(merged));
+                    } else {
+                        context.selection.set_many(std::move(hits));
+                    }
+                }
+            }
+        }
+    } else if (hovered) {
+        // 滚轮缩放：以鼠标所在画布点为锚点，缩放前后该点保持不动。
+        if (io.MouseWheel != 0.0f) {
+            const float old_zoom = zoom_;
+            zoom_ = std::clamp(zoom_ * (io.MouseWheel > 0.0f ? 1.1f : 1.0f / 1.1f),
+                               kZoomMin, kZoomMax);
+            const ImVec2 mouse_in_canvas(io.MousePos.x - origin.x, io.MousePos.y - origin.y);
+            pan_x_ += mouse_in_canvas.x / zoom_ - mouse_in_canvas.x / old_zoom;
+            pan_y_ += mouse_in_canvas.y / zoom_ - mouse_in_canvas.y / old_zoom;
+        }
+
+        // 平移手势：中键、或 Space+左键。右键平移不在这里启动，而是先记"待定点"
+        // （right_maybe_pan_），移动超阈值才转平移——这样右键短按仍能弹上下文菜单。
+        const bool pan_click = ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
+                               (space_down && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+        if (pan_click) {
+            panning_ = true;
+            right_panning_ = false; // 中键/空格平移不是右键平移
+        } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            // 右键按下：先记待定点，交给上方 right_maybe_pan_ 分支判定拖动 or 菜单。
+            right_maybe_pan_ = true;
+            right_press_x_ = io.MousePos.x;
+            right_press_y_ = io.MousePos.y;
+            right_drag_sq_ = 0.0f;
+        } else if (has_nodes && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            // 端口优先于节点本体：点在端口上就开始连线拖拽，而不是移动 / 选中节点。
+            const auto port = hit_port(io.MousePos);
+            if (std::get<0>(port) >= 0) {
+                link_dragging_ = true;
+                link_drag_node_ = std::get<0>(port);
+                link_drag_slot_ = std::get<1>(port);
+                link_drag_from_input_ = std::get<2>(port);
+                link_drag_mx_ = io.MousePos.x;
+                link_drag_my_ = io.MousePos.y;
+            } else {
+            // 从后往前命中测试，后绘制的节点在上层。
+            int hit = -1;
+            for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                const auto rect = node_rect(static_cast<std::size_t>(i));
+                const ImVec2& mn = rect.first;
+                const ImVec2& mx = rect.second;
+                if (io.MousePos.x < mn.x || io.MousePos.x > mx.x ||
+                    io.MousePos.y < mn.y || io.MousePos.y > mx.y) {
+                    continue;
+                }
+                hit = i;
+                break;
+            }
+            if (hit >= 0) {
+                const std::size_t index = static_cast<std::size_t>(hit);
+                const gal::ir::Node& node = scene->nodes[index];
+                const bool was_selected = selected_ids.count(node.id) != 0;
+                // Shift / Ctrl + 点击：切换该节点的选中（多选 / 减选）。
+                // 普通点击：未选中才单选（与工程树 / 校验面板 / Inspector 同一口径）；
+                // 已经处于多选里的节点不再"塌缩"成单选，否则一拖就把整组选区弄没了。
+                if (io.KeyShift || io.KeyCtrl) {
+                    context.selection.toggle(core::node_entity(index));
+                } else if (!was_selected) {
+                    core::select_node(*project_, context, scene->id, node.id);
+                }
+                const auto rect = node_rect(index);
+                if (io.MousePos.y <= rect.first.y + kTitleHeight * zoom_) {
+                    drag_node_ = hit;
+                    drag_off_x_ = 0.0f;
+                    drag_off_y_ = 0.0f;
+                    // 现在仍被选中的节点 + 多选：整组一起拖；否则只拖它自己。
+                    drag_group_.clear();
+                    if (selected_ids.count(node.id) != 0 && selected_ids.size() > 1) {
+                        drag_group_ = collect_selected_indices();
+                    }
+                    if (std::find(drag_group_.begin(), drag_group_.end(), index) ==
+                        drag_group_.end()) {
+                        drag_group_.push_back(index);
+                    }
+                }
+            } else {
+                // 点到空白：开始框选。拖动超阈值画选框；原地松开视为点击（清空选区）。
+                marquee_active_ = true;
+                marquee_start_x_ = io.MousePos.x;
+                marquee_start_y_ = io.MousePos.y;
+                marquee_end_x_ = io.MousePos.x;
+                marquee_end_y_ = io.MousePos.y;
+            }
+            }
+        }
+    }
+
+    // ---- 键盘：Esc 清空选区；Delete 删除选中（多选批量走复合命令，可撤销）----
+    if (scene != nullptr && ImGui::IsWindowFocused()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            context.selection.clear();
+        }
+        // 确认菜单开着时不重复触发（否则在确认界面再按 Delete 会重置待删快照）。
+        // Delete 键由 editor_app 的 SDL 事件循环统一处理（先于本面板绘制执行）：
+        // 单选删一个、多选走 RemoveNodesCommand 一条历史删整批。这里不再重复监听，
+        // 否则 app 已清空/缩减选区后本帧 IsKeyPressed(Delete) 仍为真，会拿到过期选区
+        // 二次解释成删除。批量删除的 UI 入口在右键菜单「删除选中节点（N）」。
+    }
+
+    // ---- 右键上下文：仅在"按下后几乎未移动、松开时仍在画布内"才弹菜单 ----
+    if (scene != nullptr) {
+        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            right_pressed_ = true;
+            right_press_x_ = io.MousePos.x;
+            right_press_y_ = io.MousePos.y;
+        }
+        if (right_pressed_ && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+            right_pressed_ = false;
+            right_maybe_pan_ = false; // 松开即退出待定，避免之后移动鼠标误触发平移
+            const float mx = io.MousePos.x;
+            const float my = io.MousePos.y;
+            const float ddx = mx - right_press_x_;
+            const float ddy = my - right_press_y_;
+            const bool inside = mx >= canvas_min.x && mx <= canvas_max.x &&
+                                my >= canvas_min.y && my <= canvas_max.y;
+            // 两个条件都要满足才当点击：原地松开（净位移<=6px）且期间没发生长按拖动
+            // （累计位移<=阈值）。后者防止"拖出去又拖回原点才松手"被误判成点击弹菜单。
+            const bool click_like = ddx * ddx + ddy * ddy <= 36.0f && right_drag_sq_ <= 36.0f;
+            if (inside && click_like) {
+                int hit = -1;
+                for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    const auto rect = node_rect(static_cast<std::size_t>(i));
+                    if (mx >= rect.first.x && mx <= rect.second.x &&
+                        my >= rect.first.y && my <= rect.second.y) {
+                        hit = i;
+                        break;
+                    }
+                }
+                context_node_ = hit;
+                // 屏幕坐标反算回编辑器坐标：screen = origin + (editor + pan) * zoom
+                context_editor_x_ = (mx - origin.x) / zoom_ - pan_x_;
+                context_editor_y_ = (my - origin.y) / zoom_ - pan_y_;
+                confirm_delete_ = false;
+                ImGui::OpenPopup(kContextPopup);
+            }
+        }
+    }
+
+    // ---- 连线（先画，节点覆盖其上）----
+    if (has_nodes) {
+        // 从源节点的第 slot 个输出端口画到目标节点的输入端口；端口位置见 out_port_pos / in_port_pos。
+        const auto draw_link = [&](std::size_t src_i, std::size_t src_slot,
+                                   const std::string& target_id, ImU32 color) {
+            if (target_id.empty()) return;
+            const ImVec2 p1 = out_port_pos(src_i, src_slot);
+            const int dst = find_target(target_id);
+            if (dst < 0) {
+                // 悬空目标：短红线 + 问号，提示 IR 中的引用需要修正。
+                const ImVec2 p2(p1.x + 30.0f * zoom_, p1.y);
+                dl->AddLine(p1, p2, color, 2.0f * zoom_);
+                dl->AddCircleFilled(p2, 3.0f * zoom_, color);
+                dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * zoom_,
+                            ImVec2(p2.x + 5.0f * zoom_, p2.y - 9.0f * zoom_), color, "?");
+                return;
+            }
+            const ImVec2 p2 = in_port_pos(static_cast<std::size_t>(dst));
+            const float dx = std::clamp(std::fabs(p2.x - p1.x) * 0.5f,
+                                        30.0f * zoom_, 120.0f * zoom_);
+            dl->AddBezierCubic(p1, ImVec2(p1.x + dx, p1.y),
+                               ImVec2(p2.x - dx, p2.y), p2, color, 2.0f * zoom_);
+            const float a = 7.0f * zoom_;
+            dl->AddTriangleFilled(p2, ImVec2(p2.x - a, p2.y - a * 0.6f),
+                                  ImVec2(p2.x - a, p2.y + a * 0.6f), color);
+        };
+
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            const gal::ir::Node& node = scene->nodes[i];
+            const std::vector<gal::editor::ui_imgui::NodeOutPort>& slots = out_slots_cache[i];
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                // 连线语义仍由 ir::for_each_node_ref 的字段划分决定；这里按字段直读当前值，
+                // 因为 Condition 的 true_node 为空时按 kind 认领会把 false_node 误当真分支。
+                const gal::ir::Action& action = node.actions[slots[s].action_index];
+                std::string target;
+                if (slots[s].is_choice) {
+                    if (slots[s].choice_index < action.choices.size()) {
+                        target = action.choices[slots[s].choice_index].target_node;
+                    }
+                } else {
+                    const core::ActionField field =
+                        slots[s].kind == gal::ir::NodeRefKind::BranchTrue
+                            ? core::ActionField::TrueNode
+                            : slots[s].kind == gal::ir::NodeRefKind::BranchFalse
+                                  ? core::ActionField::FalseNode
+                                  : core::ActionField::TargetNode;
+                    target = core::action_field_get(action, field);
+                }
+                draw_link(i, s, target, link_color(theme, slots[s].kind));
+            }
+        }
+
+        // ---- 拖拽中的临时连线（跟随光标，落在有效目标上时高亮该目标）----
+        if (link_dragging_ && link_drag_node_ >= 0 &&
+            link_drag_node_ < static_cast<int>(scene->nodes.size())) {
+            const std::size_t src_idx = static_cast<std::size_t>(link_drag_node_);
+            const ImVec2 fixed = link_drag_from_input_
+                                     ? in_port_pos(src_idx)
+                                     : out_port_pos(src_idx, link_drag_slot_);
+            const ImVec2 cursor(link_drag_mx_, link_drag_my_);
+            const ImU32 drag_color = to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary));
+            const float dx = std::clamp(std::fabs(cursor.x - fixed.x) * 0.5f,
+                                        30.0f * zoom_, 120.0f * zoom_);
+            const ImVec2 c1 = link_drag_from_input_ ? ImVec2(fixed.x - dx, fixed.y)
+                                                    : ImVec2(fixed.x + dx, fixed.y);
+            const ImVec2 c2 = link_drag_from_input_ ? ImVec2(cursor.x + dx, cursor.y)
+                                                    : ImVec2(cursor.x - dx, cursor.y);
+            dl->AddBezierCubic(fixed, c1, c2, cursor, drag_color, 2.0f * zoom_);
+            dl->AddCircleFilled(cursor, 3.0f * zoom_, drag_color);
+
+            // 光标落在某个节点上（且不是自己）→ 高亮它作为可投放目标。
+            int hover_target = -1;
+            const auto port = hit_port(cursor);
+            if (std::get<0>(port) >= 0) {
+                hover_target = std::get<0>(port);
+            } else {
+                for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    const auto rect = node_rect(static_cast<std::size_t>(i));
+                    if (cursor.x >= rect.first.x && cursor.x <= rect.second.x &&
+                        cursor.y >= rect.first.y && cursor.y <= rect.second.y) {
+                        hover_target = i;
+                        break;
+                    }
+                }
+            }
+            if (hover_target >= 0 && hover_target != link_drag_node_) {
+                const auto rect = node_rect(static_cast<std::size_t>(hover_target));
+                dl->AddRect(rect.first, rect.second, drag_color, 8.0f * zoom_, 0, 3.0f * zoom_);
+            }
+        }
+
+        // ---- 节点 ----
+        const ImU32 text_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary));
+        const ImU32 text_secondary = to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary));
+        // 选中态按 node_id 集合比对：多选时同一套口径——把选区 EntityId 解析回 node_id
+        // 再和 node.id 比，而不是直接比"下标派生的 EntityId"。节点增删 / 撤销 / 重排后
+        // 下标会变，按 id 比对选中框才会一直套在同一批节点上（和 Inspector / 剧情编辑一致）。
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            const gal::ir::Node& node = scene->nodes[i];
+            const auto rect = node_rect(i);
+            const bool selected = selected_ids.count(node.id) != 0;
+
+            const float rounding = 8.0f * zoom_;
+            const float title_h = kTitleHeight * zoom_;
+            dl->AddRectFilled(rect.first, rect.second,
+                              to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBg)), rounding);
+            const ImU32 title_fill = selected
+                ? to_imgui_color(theme.color(gal::ui::ThemeColor::AccentSubtle))
+                : to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised));
+            dl->AddRectFilled(rect.first, ImVec2(rect.second.x, rect.first.y + title_h),
+                              title_fill, rounding, ImDrawFlags_RoundTop);
+
+            const ImU32 border = selected
+                ? to_imgui_color(theme.color(gal::ui::ThemeColor::NodeSelected))
+                : to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
+            dl->AddRect(rect.first, rect.second, border, rounding, selected ? 2.5f : 1.5f);
+            dl->AddLine(ImVec2(rect.first.x, rect.first.y + title_h),
+                        ImVec2(rect.second.x, rect.first.y + title_h), border, 1.0f);
+
+            const float font_size = ImGui::GetFontSize() * zoom_;
+            dl->PushClipRect(ImVec2(rect.first.x + 4.0f, rect.first.y),
+                             ImVec2(rect.second.x - 4.0f, rect.first.y + title_h), true);
+            dl->AddText(ImGui::GetFont(), font_size,
+                        ImVec2(rect.first.x + 8.0f * zoom_,
+                               rect.first.y + (title_h - font_size) * 0.5f),
+                        selected ? to_imgui_color(theme.color(gal::ui::ThemeColor::TextOnAccent))
+                                 : text_color,
+                        node.title.c_str());
+            dl->PopClipRect();
+
+            const std::string count_text = std::to_string(node.actions.size()) + " 个 Action";
+            dl->AddText(ImGui::GetFont(), font_size * 0.82f,
+                        ImVec2(rect.first.x + 10.0f * zoom_, rect.first.y + title_h + 10.0f * zoom_),
+                        text_secondary, count_text.c_str());
+
+            // ---- 端口（画在节点之上的交互热区，不改节点本体绘制）----
+            // 输出口：默认色圆点；输入口：小一号的环。悬停 / 拖拽中高亮成强调色。
+            const ImU32 port_border = to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
+            const ImU32 port_out = to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary));
+            const ImU32 port_in = to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary));
+            const ImU32 port_hot = to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary));
+            const auto port_hot_now = [&](std::size_t slot, bool is_input) -> bool {
+                if (link_dragging_) {
+                    // 拖拽中：非源节点的端口都亮起来，提示"可以放到这里"。
+                    return static_cast<int>(i) != link_drag_node_;
+                }
+                if (!hovered) return false;
+                const auto hp = hit_port(io.MousePos);
+                return std::get<0>(hp) == static_cast<int>(i) &&
+                       std::get<2>(hp) == is_input &&
+                       (is_input || std::get<1>(hp) == slot);
+            };
+            const std::size_t out_count = slot_count(i);
+            for (std::size_t s = 0; s < out_count; ++s) {
+                const ImVec2 p = out_port_pos(i, s);
+                const ImU32 fill = port_hot_now(s, false) ? port_hot : port_out;
+                dl->AddCircleFilled(p, kPortRadius, fill);
+                dl->AddCircle(p, kPortRadius, port_border, 0, 1.5f);
+            }
+            const ImVec2 in_p = in_port_pos(i);
+            const ImU32 in_fill = port_hot_now(0, true) ? port_hot : port_in;
+            dl->AddCircleFilled(in_p, kPortRadius * 0.8f, in_fill);
+            dl->AddCircle(in_p, kPortRadius * 0.8f, port_border, 0, 1.5f);
+        }
+
+        // ---- 框选矩形：画在节点之上，仍受画布裁剪 ----
+        if (marquee_active_) {
+            const ImVec2 lo(std::min(marquee_start_x_, marquee_end_x_),
+                            std::min(marquee_start_y_, marquee_end_y_));
+            const ImVec2 hi(std::max(marquee_start_x_, marquee_end_x_),
+                            std::max(marquee_start_y_, marquee_end_y_));
+            const ImU32 accent =
+                to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary));
+            // 半透填充用固定淡蓝（主题强调色的 alpha 变体更直观），边框用主题强调色。
+            dl->AddRectFilled(lo, hi, IM_COL32(90, 150, 255, 40));
+            dl->AddRect(lo, hi, accent, 0.0f, 0, 1.5f);
+        }
+
+        // 底部提示在窄画布下会被裁（面板UI审查 第12条）：按可用宽度决定单行或两行。
+        const float hint_avail = avail.x - 20.0f;
+        const char* hint_line1 = "滚轮缩放 · 右键长按平移 · 拖标题移动 · 空白框选多选";
+        const char* hint_line2 = "拖端口连线 · Shift/Ctrl 加选 · 右键节点运行 / 复制 / 删除";
+        const float hint1_w = ImGui::CalcTextSize(hint_line1).x;
+        const float line_h = ImGui::GetTextLineHeight();
+        if (hint1_w <= hint_avail) {
+            draw_hint("滚轮缩放 · 右键长按拖动平移 · 拖拽标题移动节点 · 拖端口连线 · 右键菜单",
+                      canvas_max.y - line_h - 8.0f);
+        } else {
+            const float base_y = canvas_max.y - line_h * 2.0f - 10.0f;
+            draw_hint(hint_line1, base_y);
+            draw_hint(hint_line2, base_y + line_h + 2.0f);
+        }
+    }
+
+    dl->PopClipRect();
+
+    // ---- 连线落点有多个出口时弹菜单（在 PopClipRect 之后，避免被画布裁剪）----
+    // 场景：多选项节点 / 条件真假分支有多个输出口，拖到目标后让作者挑"连到哪个口"。
+    // 反向拖拽（从输入口拖到源节点）时，菜单列出源节点的出口，语义完全一致。
+    if (scene != nullptr && pending_link_.has_value()) {
+        const int node_count = static_cast<int>(scene->nodes.size());
+        const PendingLink& link = *pending_link_;
+        const bool stale = link.source >= node_count || link.target >= node_count;
+        const std::vector<NodeOutPort> slots =
+            stale ? std::vector<NodeOutPort>{}
+                  : out_slots(scene->nodes[static_cast<std::size_t>(link.source)]);
+        if (stale || link.to_slot >= slots.size()) {
+            // 菜单跨帧存活，节点可能已被删除 / 撤销，或出口数变了：安静放弃这次连线。
+            pending_link_.reset();
+        } else if (!link_menu_opened_) {
+            ImGui::SetNextWindowPos(ImVec2(link_drag_mx_, link_drag_my_));
+            ImGui::OpenPopup(kLinkTargetPopup);
+            link_menu_opened_ = true;
+        } else if (ImGui::BeginPopup(kLinkTargetPopup)) {
+            const std::size_t src_idx = static_cast<std::size_t>(link.source);
+            const std::size_t dst_idx = static_cast<std::size_t>(link.target);
+            const char* dst_title = scene->nodes[dst_idx].title.c_str();
+            ImGui::TextDisabled(link.is_from_input ? "从「%s」连出 ->" : "连到「%s」 <-",
+                                dst_title);
+            ImGui::Separator();
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                const std::string label = out_slot_label(scene->nodes[src_idx], slots[s]);
+                if (ImGui::MenuItem(label.c_str())) {
+                    commit_node_link(context, *scene, link.source, link.target, slots[s]);
+                    ImGui::CloseCurrentPopup();
+                    pending_link_.reset();
+                }
+            }
+            ImGui::EndPopup();
+        } else {
+            pending_link_.reset(); // 用户点在菜单外：取消
+        }
+        if (!pending_link_.has_value()) link_menu_opened_ = false;
+    }
+
+    // ---- 右键弹出菜单（在 PopClipRect 之后，避免被画布裁剪）----
+    // 确认菜单被关掉（点在外面 / Esc）即视为取消挂起的批量删除，避免下次右键又冒出旧确认。
+    if (scene != nullptr && batch_delete_pending_ && !ImGui::IsPopupOpen(kContextPopup)) {
+        batch_delete_pending_ = false;
+        batch_delete_indices_.clear();
+    }
+    if (scene != nullptr && ImGui::BeginPopup(kContextPopup)) {
+        // 批量删除确认同样跨帧存活：待删快照可能已被撤销 / 增删弄失效，先校验再展示。
+        if (batch_delete_pending_) {
+            for (std::size_t index : batch_delete_indices_) {
+                if (index >= scene->nodes.size()) {
+                    batch_delete_pending_ = false;
+                    batch_delete_indices_.clear();
+                    break;
+                }
+            }
+        }
+
+        // 菜单跨帧存活，而节点列表可能在这期间变化（Delete 快捷键、撤销、切场景）。
+        // context_node_ 是下标：不校验就会出现"右键最后一个节点 → 按 Delete → 菜单仍开着"
+        // 时读 nodes[size] 的越界访问。
+        const int node_count = static_cast<int>(scene->nodes.size());
+        const bool has_node = context_node_ >= 0 && context_node_ < node_count;
+        if (context_node_ >= 0 && !has_node) {
+            context_node_ = -1;
+            confirm_delete_ = false;
+            delete_ref_count_ = 0;
+        }
+
+        if (batch_delete_pending_) {
+            ImGui::TextColored(kDangerColor, "将删除 %zu 个节点，其中 %d 处跳转会失效",
+                               batch_delete_indices_.size(), batch_delete_ref_count_);
+            ImGui::Separator();
+            if (ImGui::MenuItem("一并清空这些引用后删除")) commit_batch_delete(true);
+            if (ImGui::MenuItem("仍要删除（保留无效引用）")) commit_batch_delete(false);
+            ImGui::Separator();
+            if (ImGui::MenuItem("取消")) {
+                batch_delete_pending_ = false;
+                batch_delete_indices_.clear();
+            }
+        } else if (confirm_delete_ && has_node) {
+            ImGui::TextColored(kDangerColor,
+                               "有 %d 处跳转指向此节点，删除后将变成无效引用",
+                               delete_ref_count_);
+            ImGui::Separator();
+            if (ImGui::MenuItem("一并清空这些引用后删除")) {
+                context.commands.dispatch(std::make_unique<core::RemoveNodeCommand>(
+                    scene, static_cast<std::size_t>(context_node_), &context.selection, true));
+                confirm_delete_ = false;
+                context_node_ = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::MenuItem("仍要删除（保留无效引用）")) {
+                context.commands.dispatch(std::make_unique<core::RemoveNodeCommand>(
+                    scene, static_cast<std::size_t>(context_node_), &context.selection, false));
+                confirm_delete_ = false;
+                context_node_ = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("取消")) {
+                confirm_delete_ = false;
+            }
+        } else {
+            ImGui::TextDisabled(has_node ? "节点操作" : "画布操作");
+            ImGui::Separator();
+            if (ImGui::BeginMenu("新增节点")) {
+                draw_new_node_items(scene, context, context_editor_x_, context_editor_y_);
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("重置视图")) {
+                pan_x_ = 0.0f;
+                pan_y_ = 0.0f;
+                zoom_ = 1.0f;
+            }
+            // 多选时提供批量删除（走 RemoveNodesCommand，一条历史整体撤销）。
+            const std::vector<std::size_t> selected = collect_selected_indices();
+            if (selected.size() > 1) {
+                ImGui::Separator();
+                ImGui::TextDisabled("已选中 %zu 个节点", selected.size());
+                ImGui::PushStyleColor(ImGuiCol_Text, kDangerColor);
+                // NoAutoClosePopups：有待删引用时先在同一个菜单里弹确认。
+                const bool delete_selected = ImGui::Selectable(
+                    ("删除选中节点（" + std::to_string(selected.size()) + "）").c_str(),
+                    false, ImGuiSelectableFlags_NoAutoClosePopups);
+                ImGui::PopStyleColor();
+                if (delete_selected) begin_batch_delete(selected);
+            }
+            if (has_node) {
+                ImGui::Separator();
+                const std::size_t index = static_cast<std::size_t>(context_node_);
+                const std::string node_id = scene->nodes[index].id;
+                if (ImGui::MenuItem("从此节点开始运行", "F6")) {
+                    // 立刻进入游戏模式，先关菜单避免回到编辑器时弹窗残留。
+                    ImGui::CloseCurrentPopup();
+                    if (run_from_node_) run_from_node_(scene->id, node_id);
+                }
+                if (ImGui::MenuItem("复制此节点", "Ctrl+D")) {
+                    dispatch_duplicate_node(*scene, index, context);
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, kDangerColor);
+                // 用 Selectable 并保持弹窗打开，以便在同一个菜单里展示引用警告。
+                const bool delete_clicked = ImGui::Selectable(
+                    "删除此节点", false, ImGuiSelectableFlags_NoAutoClosePopups);
+                ImGui::PopStyleColor();
+                if (delete_clicked) {
+                    delete_ref_count_ = gal::ir::count_references(*scene, node_id, context_node_);
+                    if (delete_ref_count_ > 0) {
+                        confirm_delete_ = true;
+                    } else {
+                        context.commands.dispatch(std::make_unique<core::RemoveNodeCommand>(
+                            scene, index, &context.selection, false));
+                        // 删完必须关菜单：菜单保持打开时，下一次点击会作用到"顶上来的
+                        // 那个节点"（同一个下标，已经是另一个节点了）。
+                        context_node_ = -1;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
+} // namespace gal::editor::ui_imgui

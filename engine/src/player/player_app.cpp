@@ -1,0 +1,855 @@
+#include "gal/player/player_app.h"
+
+#include "gal/game/save_overlay.h"
+#include "gal/game/game_draw.h"
+#include "gal/game/game_page.h"
+#include "gal/game/game_ui.h"
+#include "gal/game/window_mode.h"
+#include "gal/game/save_runner.h"
+#include "gal/game/snow_particle.h"
+#include "gal/game/ui_kit.h"
+
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace gal::player {
+
+PlayerApp::~PlayerApp() {
+    shutdown();
+}
+
+bool PlayerApp::initialize(const std::string& project_path) {
+    ui_imgui::SdlImguiHost::Config config;
+    config.width = 1280;
+    config.height = 720;
+    config.font_size = 21.0f;
+    config.docking = false; // 播放器不需要 DockSpace
+
+    std::string error;
+    if (!ir::project_load(project_path, &project_, &error)) {
+        // 导出时漏带工程文件是常见失误：与其黑屏，不如载入内置示例并提示。
+        project_ = ir::make_sample_project();
+        notify("工程加载失败（" + error + "），已载入内置示例");
+    }
+    config.title = project_.name.empty() ? "Galgame" : project_.name;
+
+    if (!host_.create(config)) return false;
+
+    // 示例工程用 Summer Pockets 风（浅底海蓝）预设，游戏内 UI 默认走配套的
+    // 扁平对白布局；作者若要其它观感，可在工程里覆盖 token 或换内置主题。
+    // 配色跟着工程记的 UI 套装走：经典套装用暗色，SP 套装用海蓝。
+    // 作者在编辑器里换套装后导出，播放器不会还停在旧配色上。
+    theme_ = project_.ui.preset == "classic" ? ui::Theme::builtin_dark()
+                                             : ui::Theme::builtin_summerpockets();
+    theme_manager_.set_theme(theme_);
+    theme_manager_.apply(1.0f);
+
+    resources_.register_project(project_);
+    stage_.set_theme(&theme_);
+    // 导出包里作者调好的界面跟着工程走；没有 ui 字段时投影到内置默认布局。
+    stage_.set_ui_layout(&project_.ui);
+
+    // 功能栏回调：RuntimeStage 只报告点了哪个，开关哪些窗口由这里决定。
+    // 这是"菜单栏必须显式可点"的落地——玩家不必先知道 Tab/H/F1 才能存档。
+    stage_.set_hud_action_handler([this](game::HudAction action) {
+        switch (action) {
+            case game::HudAction::QuickSave:
+                if (runner_ != nullptr) save_slot(16);
+                break;
+            case game::HudAction::QuickLoad:
+                if (runner_ != nullptr) load_slot(16);
+                break;
+            case game::HudAction::Save:
+                close_overlays();
+                game::set_save_load_mode(false);
+                save_overlay_ = true;
+                break;
+            case game::HudAction::Load:
+                close_overlays();
+                game::set_save_load_mode(true);
+                save_overlay_ = true;
+                break;
+            case game::HudAction::Back:
+                // 引擎没有历史回退能力，渲染层把这一项画成禁用；这里留空以免误动作。
+                break;
+            case game::HudAction::Record:
+                // 底栏 RECORD = 记录页（参考图）；回看仍走 H / 滚轮。
+                close_overlays();
+                game::set_record_scroll(0);
+                record_overlay_ = true;
+                break;
+            case game::HudAction::Auto:
+                // 自动与跳过互斥：两个都开会在同一帧各推一次，多跳一句。
+                stage_.set_auto_mode(!stage_.auto_mode());
+                if (stage_.auto_mode()) hud_skip_ = false;
+                break;
+            case game::HudAction::Skip:
+                hud_skip_ = !hud_skip_;
+                if (hud_skip_) stage_.set_auto_mode(false);
+                break;
+            case game::HudAction::Title:
+                // 与 Esc 菜单的"返回标题"同一路径，复用状态复位，避免两套流程。
+                back_to_title();
+                break;
+            case game::HudAction::Quit:
+            {
+                SDL_Event quit{};
+                quit.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&quit);
+                break;
+            }
+            case game::HudAction::Settings:
+                close_overlays();
+                settings_overlay_ = true;
+                break;
+            case game::HudAction::Hide:
+                // 渲染层会同时停掉自动/跳过；这里只需要清掉本地的常开跳过。
+                hud_skip_ = false;
+                break;
+        }
+    });
+
+    // 右侧竖排快捷列：关闭（隐藏界面）/ 语音（重播）/ 记录（回看）/ 锁定（阻止鼠标推进）。
+    stage_.set_rail_action_handler([this](game::RailAction action) {
+        switch (action) {
+            case game::RailAction::Close:
+                stage_.set_hud_hidden(true);
+                hud_skip_ = false;
+                break;
+            case game::RailAction::Voice:
+                // 语音重播尚未接音频通道：显式忽略，避免看起来能点却毫无反应。
+                break;
+            case game::RailAction::Record:
+                close_overlays();
+                backlog_overlay_ = true;
+                break;
+            case game::RailAction::Lock:
+                // 锁定的语义是"别推进"：自动/跳过若还开着，锁定就形同虚设。
+                stage_.set_locked(!stage_.locked());
+                if (stage_.locked()) {
+                    stage_.set_auto_mode(false);
+                    hud_skip_ = false;
+                    skip_held_ = false;
+                }
+                break;
+        }
+    });
+    stage_.set_texture_lookup([this](const std::string& resource_id) -> game::StageTexture {
+        const std::string path = resources_.resolve(resource_id);
+        if (path.empty()) return {};
+        const game::TextureInfo* info = textures_.load(path);
+        if (info == nullptr || !info->valid()) return {};
+        return game::StageTexture{info->gl_texture, info->width, info->height};
+    });
+
+    audio_.init();
+    load_settings();
+    // 确定性下雪默认关闭；设环境变量 GAL_SNOW=1 可打开看效果（无需改代码重编）。
+    if (const char* env = std::getenv("GAL_SNOW"); env != nullptr && env[0] != '\0'
+        && std::strcmp(env, "0") != 0) {
+        snow_enabled_ = true;
+    }
+    // 启动即按存档里的窗口设置开窗：全屏 / 上次分辨率在重启后仍然生效。
+    gal::game::apply_window_mode(host_.window(), settings_, /*recenter=*/true);
+    load_read_marks();
+    gallery_.load("saves/gallery.json");
+    // 不再直接 new_game()：先进标题画面，「开始/继续」由玩家决定。
+    // 标题需要知道最近存档的时间来渲染「继续游戏」的说明。
+    refresh_continue();
+    return true;
+}
+
+void PlayerApp::refresh_continue() {
+    continue_slot_ = -1;
+    continue_hint_.clear();
+    std::string error;
+    // 标题画面的「继续」只认当前工程的档：跨工程槽位读档会被归属校验拦下，
+    // 与其给出一个点了必失败的提示，不如从一开始就不显示（与存档列表同一口径）。
+    const std::vector<game::SaveSlot> slots =
+        game::filter_slots_by_project(saves_.list(&error), project_.name);
+    const game::SaveSlot* latest = nullptr;
+    for (const game::SaveSlot& slot : slots) {
+        // saved_at 是 "YYYY-MM-DD HH:MM:SS" 定宽格式，字典序即时间序。
+        if (latest == nullptr || slot.saved_at > latest->saved_at) latest = &slot;
+    }
+    if (latest != nullptr) {
+        continue_slot_ = latest->slot;
+        continue_hint_ = game::format_save_stamp(latest->saved_at);
+    }
+}
+
+void PlayerApp::back_to_title() {
+    if (runner_ != nullptr) {
+        // 与 shutdown 同语义：离开运行态前把进度性数据落盘。
+        persist_read_marks();
+        persist_settings();
+        gallery_.persist("saves/gallery.json");
+    }
+    runner_.reset();
+    stage_.set_state(nullptr);
+    stage_.set_auto_mode(false);
+    stage_.set_hud_hidden(false);
+    // 锁定是"本局"状态：回标题必须解除，否则下一局开局就点不动。
+    stage_.set_locked(false);
+    hud_skip_ = false;
+    close_overlays();
+    game_menu_open_ = false;
+    end_card_shown_ = false;
+    marked_serial_ = 0;
+    last_auto_node_.clear();
+    title_screen_ = true;
+    refresh_continue();
+}
+
+void PlayerApp::new_game() {
+    runner_ = std::make_unique<game::StoryRunner>(project_);
+    runner_->set_gallery(&gallery_);
+    if (!runner_->start()) {
+        notify("启动失败：入口场景或入口节点缺失");
+        stage_.set_state(nullptr);
+        return;
+    }
+    stage_.set_state(&runner_->state());
+    // 新开一局同样清掉上一局的锁定/自动/跳过，避免"开局点不动"。
+    stage_.set_locked(false);
+    stage_.set_auto_mode(false);
+    hud_skip_ = false;
+    apply_settings();
+    end_card_shown_ = false;
+    marked_serial_ = 0;
+    // 清空后第一帧 update 就会写一次自动存档：进游戏立刻有档次可读。
+    last_auto_node_.clear();
+    hud_skip_ = false;
+    title_screen_ = false;
+    game_menu_open_ = false;
+    stage_.set_auto_mode(false);
+    stage_.set_hud_hidden(false);
+    close_overlays();
+}
+
+void PlayerApp::shutdown() {
+    if (runner_ != nullptr) {
+        persist_read_marks();
+        persist_settings();
+        gallery_.persist("saves/gallery.json");
+    }
+    runner_.reset();
+    stage_.set_state(nullptr);
+    audio_.stop("bgm");
+    audio_.stop("sfx");
+    audio_.stop("voice");
+    audio_.shutdown();
+    host_.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// 事件与推进
+// ---------------------------------------------------------------------------
+
+void PlayerApp::handle_event(const SDL_Event& event, bool* running) {
+    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        *running = false;
+        return;
+    }
+    // 滚轮上滑打开回看：几乎全部商业 galgame 都有这个操作，
+    // 玩家不会先去记 H 键，滚一下是最自然的第一反应。
+    if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.y > 0.0f) {
+        if (!title_screen_ && !game_menu_open_ && !stage_.hud_hidden() && !save_overlay_
+            && !settings_overlay_ && !record_overlay_ && !gallery_overlay_ && !end_card_shown_) {
+            backlog_overlay_ = true;
+        }
+        return;
+    }
+    if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return;
+    const SDL_Keycode key = event.key.key;
+
+    if (key == SDLK_ESCAPE) {
+        if (title_screen_) {
+            // 标题画面上 Esc 只负责关设置/退出程序。
+            // 画廊开着时不在这里关:交给画廊页自己处理,它要先退 CG 放大态再关页。
+            if (settings_overlay_) settings_overlay_ = false;
+            else if (gallery_overlay_) { /* 画廊页自处理 Esc */ }
+            else *running = false;
+            return;
+        }
+        if (stage_.hud_hidden()) {
+            // 隐藏界面时 Esc 先恢复界面，其他键不响应剧情操作。
+            stage_.set_hud_hidden(false);
+            return;
+        }
+        if (game_menu_open_) {
+            game_menu_open_ = false;
+        } else if (save_overlay_ || settings_overlay_ || backlog_overlay_ || record_overlay_) {
+            close_overlays();
+        } else if (gallery_overlay_) {
+            // 画廊开着时 Esc 不在这里关:交给画廊页自己处理——放大态先退回网格,
+            // 再按一次 Esc 才关整页(见 gallery_page.cpp 的 Esc 分支)。
+        } else {
+            // Esc 不再直接退出程序：改弹游戏内菜单（继续/存读档/返回标题/退出）。
+            game_menu_open_ = true;
+        }
+        return;
+    }
+    if (title_screen_) return;                 // 标题画面只认 Esc 和鼠标
+    if (game_menu_open_) return;               // 菜单打开时不响应任何游戏快捷键
+
+    if (stage_.hud_hidden()) {
+        // 隐藏界面时键盘不应继续操作剧情（尤其 Enter 会选中看不见的选项）。
+        return;
+    }
+    // 三个覆盖层互斥：同时开两个会互相遮挡，且点击语义会打架。
+    if (key == SDLK_TAB) {
+        const bool open = !save_overlay_;
+        close_overlays();
+        // 用快捷键打开存档页时固定回"保存"模式，不继承上次在页里点过 LOAD 的状态。
+        game::set_save_load_mode(false);
+        save_overlay_ = open;
+        return;
+    }
+    if (key == SDLK_H) {
+        const bool open = !backlog_overlay_;
+        close_overlays();
+        backlog_overlay_ = open;
+        return;
+    }
+    if (key == SDLK_F1) {
+        const bool open = !settings_overlay_;
+        close_overlays();
+        settings_overlay_ = open;
+        return;
+    }
+    if (key == SDLK_F5) {
+        save_slot(16);
+        return;
+    }
+    if (key == SDLK_F9) {
+        load_slot(16);
+        return;
+    }
+
+    // 覆盖层打开时不响应推进，否则点「读取」会顺带跳过一句对白。
+    if (save_overlay_ || settings_overlay_ || backlog_overlay_ || record_overlay_
+        || end_card_shown_) return;
+    if (runner_ == nullptr) return;
+
+    if (!runner_->state().pending_choices.empty()) {
+        if (key == SDLK_UP) {
+            stage_.move_choice_selection(-1);
+        } else if (key == SDLK_DOWN) {
+            stage_.move_choice_selection(1);
+        } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            const int index = stage_.confirm_choice();
+            if (index >= 0) {
+                runner_->choose(static_cast<std::size_t>(index));
+                stage_.set_state(&runner_->state());
+            }
+        }
+        return;
+    }
+    if (key == SDLK_SPACE || key == SDLK_RETURN) advance_once();
+}
+
+void PlayerApp::advance_once() {
+    if (runner_ == nullptr) return;
+    runner_->advance();
+    stage_.set_state(&runner_->state());
+}
+
+void PlayerApp::update(float dt) {
+    if (runner_ == nullptr) return;
+    // 覆盖层/菜单/标题打开时冻结演出：否则开着自动去翻存档，回来剧情已经翻了半页。
+    if (title_screen_ || game_menu_open_ || save_overlay_ || backlog_overlay_
+        || settings_overlay_ || record_overlay_ || gallery_overlay_) return;
+
+    stage_.update(dt);
+    game::mark_stage_line(*runner_, read_marks_, &marked_serial_);
+    // 当前场景算"已到达"：先记账再落盘，退出时统一持久化。
+    read_marks_.mark_progress(
+        game::ReadMarkStore::progress_key(runner_->scene_id(), runner_->node_id()));
+
+    // Wait 指令：递减剩余时间，到 0 自动越向下一条指令。
+    if (runner_->state().wait_remaining_ms > 0.0) {
+        const bool waiting = runner_->tick_wait(static_cast<double>(dt) * 1000.0);
+        stage_.set_state(&runner_->state());
+        if (waiting) return;
+    }
+
+    // 跳过已读：按住 Ctrl 连续越过「上次启动前读过」的内容。
+    stage_.set_skip_active(skip_held_ || hud_skip_);
+    if (skip_held_ || hud_skip_) {
+        game::skip_read_lines(stage_, *runner_, settings_, read_marks_, &marked_serial_);
+    }
+
+    // 自动播放 / 选项确认产生的推进请求
+    game::drain_stage_request(stage_, *runner_);
+
+    auto commands = runner_->drain_audio_commands();
+    if (!commands.empty()) audio_.consume(commands, resources_);
+
+    // 自动存档：节点一变就覆盖槽位 0。失败不打断演出，只提示一次。
+    std::string auto_save_error;
+    game::auto_save_on_node_change(saves_, project_.name, *runner_, &last_auto_node_,
+                                   &auto_save_error);
+    if (!auto_save_error.empty()) notify("自动存档失败：" + auto_save_error);
+
+    if (runner_->state().finished) end_card_shown_ = true;
+}
+
+// ---------------------------------------------------------------------------
+// 绘制
+// ---------------------------------------------------------------------------
+
+void PlayerApp::draw() {
+    if (title_screen_) {
+        draw_title();
+    } else {
+        draw_stage();
+    }
+    if (end_card_shown_) draw_end_card();
+    if (save_overlay_) draw_save_overlay();
+    if (backlog_overlay_) draw_backlog_overlay();
+    if (settings_overlay_) draw_settings_overlay();
+    if (record_overlay_) draw_record_overlay();
+    if (gallery_overlay_) draw_gallery_overlay();
+    if (pending_page_ != game::PageMenu::None) {
+        const game::PageMenu action = pending_page_;
+        pending_page_ = game::PageMenu::None;
+        apply_page_menu(action);
+    }
+    if (!title_screen_ && game_menu_open_) {
+        const game::GameMenuAction action = game::draw_game_menu(
+            theme_, runner_ != nullptr, /*can_back_to_title=*/true, &project_.ui);
+        switch (action) {
+            case game::GameMenuAction::Resume:
+                game_menu_open_ = false;
+                break;
+            case game::GameMenuAction::Save:
+            case game::GameMenuAction::Load:
+                game::set_save_load_mode(action == game::GameMenuAction::Load);
+                // 存/读走同一个存档窗口：读档失败时窗口保持打开，玩家可重试。
+                game_menu_open_ = false;
+                save_overlay_ = true;
+                break;
+            case game::GameMenuAction::Settings:
+                game_menu_open_ = false;
+                settings_overlay_ = true;
+                break;
+            case game::GameMenuAction::Gallery:
+                game_menu_open_ = false;
+                gallery_overlay_ = true;
+                break;
+            case game::GameMenuAction::BackToTitle:
+                back_to_title();
+                break;
+            case game::GameMenuAction::Quit:
+                // 与 Esc 同语义：置空 runner 交给主循环收尾
+                {
+                    SDL_Event quit{};
+                    quit.type = SDL_EVENT_QUIT;
+                    SDL_PushEvent(&quit);
+                }
+                break;
+            case game::GameMenuAction::None:
+                break;
+        }
+    }
+}
+
+void PlayerApp::draw_title() {
+    // 标题画面也要显示 notify 提示：读档失败、工程回退等消息只写在
+    // splash_message_ 里，漏掉这一段玩家就永远看不到原因。
+    if (!splash_message_.empty()) {
+        ImGui::SetNextWindowPos(ImVec2(16.0f, 12.0f));
+        ImGui::Begin("##title_splash", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove
+                         | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize
+                         | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground);
+        ImGui::TextDisabled("%s", splash_message_.c_str());
+        ImGui::End();
+    }
+
+    game::TitleScreenInfo info;
+    info.game_title = project_.name;
+    info.version = project_.version;
+    info.has_continue = continue_slot_ >= 0;
+    info.continue_hint = continue_hint_;
+
+    switch (game::draw_title_screen(info, theme_, &project_.ui)) {
+        case game::TitleAction::NewGame:
+            new_game();
+            break;
+        case game::TitleAction::Continue:
+            // 读档失败（存档损坏等）留在标题画面，notify 已给出原因。
+            if (continue_slot_ >= 0 && load_slot(continue_slot_)) {
+                title_screen_ = false;
+            }
+            break;
+        case game::TitleAction::Settings:
+            settings_overlay_ = true;
+            break;
+        case game::TitleAction::Gallery:
+            gallery_overlay_ = true;
+            break;
+        case game::TitleAction::Quit: {
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&quit);
+            break;
+        }
+        case game::TitleAction::None:
+            break;
+    }
+}
+
+void PlayerApp::draw_stage() {
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse
+        | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
+        | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::Begin("##player_stage", nullptr, flags);
+    ImGui::PopStyleVar();
+
+    stage_.draw();
+
+    // 确定性下雪：默认关闭。打开后盖在舞台之上，按演出时钟画出整片雪。
+    if (snow_enabled_) draw_snow();
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool overlay_open = title_screen_ || game_menu_open_ || save_overlay_
+        || settings_overlay_ || backlog_overlay_ || record_overlay_;
+    if (!overlay_open && !end_card_shown_ && io.MouseClicked[ImGuiMouseButton_Left]) {
+        const ImVec2 window_pos = ImGui::GetWindowPos();
+        const ImVec2 local(io.MousePos.x - window_pos.x, io.MousePos.y - window_pos.y);
+        // 先判功能栏：否则点「存档」会顺带推进一句对白。
+        if (stage_.click_hud(local)) {
+            // 功能栏点击已被消费
+        } else if (stage_.handle_click(local)) {
+            game::drain_stage_request(stage_, *runner_);
+        }
+    }
+
+    if (!splash_message_.empty()) {
+        ImGui::SetCursorScreenPos(
+            ImVec2(ImGui::GetWindowPos().x + 16.0f, ImGui::GetWindowPos().y + 12.0f));
+        ImGui::TextDisabled("%s", splash_message_.c_str());
+        ImGui::Dummy(ImVec2(1.0f, 1.0f));
+    }
+
+    ImGui::End();
+}
+
+void PlayerApp::draw_snow() {
+    // 确定性下雪：粒子位置是 snow_time_ 的解析函数（见 snow_particle.h），
+    // 无跨帧累积状态，同 t 可精确复现。
+    const ImGuiIO& io = ImGui::GetIO();
+    const float avail_w = io.DisplaySize.x;
+    const float avail_h = io.DisplaySize.y;
+    if (avail_w <= 1.0f || avail_h <= 1.0f) return;
+
+    // 舞台是 16:9 letterbox（与 RuntimeStage::kStageAspect 一致）：
+    // 雪只落在舞台矩形内，按舞台像素等比缩放，这样雪与背景/立绘同一取景。
+    float stage_w = std::min(avail_w, avail_h * 16.0f / 9.0f);
+    float stage_h = stage_w * 9.0f / 16.0f;
+    const ImVec2 stage_min((avail_w - stage_w) * 0.5f, (avail_h - stage_h) * 0.5f);
+    const ImVec2 stage_max(stage_min.x + stage_w, stage_min.y + stage_h);
+
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    game::SnowParticles::draw(dl, stage_min, stage_max, snow_time_);
+}
+
+void PlayerApp::draw_end_card() {
+    // 结局卡也走全屏页语言：半透明深蓝（与 Esc 暂停同一份 Overlay 底），
+    // 条目用 page_menu_entry——不再是"ui_kit 浮动窗 + 默认控件"的第三套观感。
+    const ImVec2 view = ImGui::GetIO().DisplaySize;
+    if (view.x < 8.0f || view.y < 8.0f) return;
+    const game::PageMetrics m = game::page_metrics(view.x, view.y);
+    if (!game::begin_page("##end_card", nullptr, nullptr, theme_, m,
+                          game::PageHeaderStyle::Overlay)) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+
+    // “— 完 —”：居中 + 字距，与页面大标题同一排版手法。
+    const char* label = "— 完 —";
+    const float size = std::clamp(view.y * 0.055f, 22.0f, 44.0f);
+    const float label_w = game::draw::text_width(font, size, label)
+                          + std::strlen(label) * size * 0.18f;
+    const float top = view.y * 0.26f;
+    game::draw::draw_spaced_text(dl, font, size, ImVec2((view.x - label_w) * 0.5f, top),
+                                 IM_COL32(255, 255, 255, 235), label, size * 0.18f);
+
+    struct EndEntry {
+        const char* id;
+        const char* label;
+        std::function<void()> run;
+    };
+    const EndEntry entries[] = {
+        {"##end_restart", "重新开始", [this] { new_game(); }},
+        {"##end_backlog", "回看", [this] { backlog_overlay_ = true; }},
+        {"##end_quit",
+         "退出",
+         [this] {
+             // 与 Esc 同语义：置空 runner 交给主循环收尾
+             SDL_Event quit{};
+             quit.type = SDL_EVENT_QUIT;
+             SDL_PushEvent(&quit);
+         }},
+    };
+    const float w = std::clamp(view.x * 0.26f, 220.0f, 380.0f);
+    const float h = std::clamp(view.y * 0.058f, 36.0f, 52.0f);
+    const float gap = std::clamp(view.y * 0.012f, 8.0f, 14.0f);
+    float y = top + size * 1.8f;
+    for (const EndEntry& entry : entries) {
+        if (game::page_menu_entry_button(entry.id, ImVec2((view.x - w) * 0.5f, y),
+                                         ImVec2((view.x + w) * 0.5f, y + h), entry.label,
+                                         nullptr, true)) {
+            entry.run();
+        }
+        y += h + gap;
+    }
+
+    game::end_page();
+}
+
+void PlayerApp::draw_save_overlay() {
+    if (!game::begin_save_window(&save_overlay_, "存档", theme_, &project_.ui)) return;
+
+    game::SaveGridCallbacks callbacks;
+    callbacks.on_save = [this](int slot) { save_slot(slot); };
+    callbacks.on_load = [this](int slot) {
+        // 读档失败时保留存档窗口，让玩家能重试或换槽位。
+        if (load_slot(slot)) save_overlay_ = false;
+    };
+    game::draw_save_grid(saves_, resources_, textures_, callbacks, game::kManualSlotCount,
+                         &save_sort_, theme_, &project_.ui, project_.name);
+
+    game::end_save_window(&save_overlay_, "F5 快存 / F9 快读（16 号槽）", &save_sort_,
+                          theme_, &project_.ui,
+                          [this](game::PageMenu action) { handle_page_menu(action); });
+}
+
+void PlayerApp::draw_backlog_overlay() {
+    static const std::vector<game::BacklogEntry> empty;
+    const std::vector<game::BacklogEntry>& entries =
+        runner_ != nullptr ? runner_->backlog() : empty;
+    game::draw_backlog_window(&backlog_overlay_, entries, theme_, &project_.ui, "H 开关");
+}
+
+void PlayerApp::draw_settings_overlay() {
+    // 标题画面也能开设置，但那时没有可存的进度：不给底栏跳转能力，
+    // SAVE/LOAD/RECORD/TITLE/QUIT 会画成禁用态，而不是"点了没反应"。
+    const bool in_game = !title_screen_ && runner_ != nullptr;
+    game::PageMenuHandler menu;
+    if (in_game) menu = [this](game::PageMenu action) { handle_page_menu(action); };
+    game::draw_settings_window(&settings_overlay_, settings_, &settings_dirty_, theme_,
+                               &project_.ui, [this] { apply_settings(); gal::game::apply_window_mode(host_.window(), settings_); },
+                               [this] { persist_settings(); }, "F1 开关此界面", menu);
+}
+
+void PlayerApp::draw_record_overlay() {
+    int completion = 0;
+    const std::vector<game::RecordRow> rows = record_rows(&completion);
+    game::draw_record_page(&record_overlay_, rows, completion, theme_, &project_.ui,
+                           [this](game::PageMenu action) { handle_page_menu(action); });
+}
+
+void PlayerApp::draw_gallery_overlay() {
+    game::GalleryPageParams params;
+    params.visible = &gallery_overlay_;
+    params.tab = &gallery_tab_;
+    params.layout = &project_.ui;
+    params.resources = &resources_;
+    params.textures = &textures_;
+    params.menu = [this](game::PageMenu action) { handle_page_menu(action); };
+    game::draw_gallery_page(theme_, project_, gallery_, params);
+}
+
+void PlayerApp::close_overlays() {
+    save_overlay_ = false;
+    settings_overlay_ = false;
+    backlog_overlay_ = false;
+    record_overlay_ = false;
+    gallery_overlay_ = false;
+}
+
+void PlayerApp::handle_page_menu(game::PageMenu action) { pending_page_ = action; }
+
+void PlayerApp::apply_page_menu(game::PageMenu action) {
+    switch (action) {
+        case game::PageMenu::Save:
+        case game::PageMenu::Load:
+            // 标题画面也能打开设置页，但那里没有存读档对象：宁可不响应，
+            // 也不能让玩家点出一个"SAVE 点了没反应"的页面。
+            if (runner_ == nullptr || title_screen_) break;
+            close_overlays();
+            game::set_save_load_mode(action == game::PageMenu::Load);
+            save_overlay_ = true;
+            break;
+        case game::PageMenu::Config:
+            close_overlays();
+            settings_overlay_ = true;
+            break;
+        case game::PageMenu::Record:
+            close_overlays();
+            game::set_record_scroll(0);
+            record_overlay_ = true;
+            break;
+        case game::PageMenu::Title:
+            close_overlays();
+            back_to_title();
+            break;
+        case game::PageMenu::Quit: {
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&quit);
+            break;
+        }
+        default: // None / Back：Back 由各页面自己关窗
+            break;
+    }
+}
+
+std::vector<game::RecordRow> PlayerApp::record_rows(int* completion_percent) const {
+    std::vector<game::RecordRow> rows;
+    rows.reserve(project_.scenes.size());
+    int visited = 0;
+    for (const ir::Scene& scene : project_.scenes) {
+        const std::string scene_title = scene.title.empty() ? scene.id : scene.title;
+        for (const ir::Node& node : scene.nodes) {
+            const bool seen = read_marks_.progress_seen(
+                game::ReadMarkStore::progress_key(scene.id, node.id));
+            game::RecordRow row;
+            row.no = static_cast<int>(rows.size()) + 1;
+            // 只有一个场景时不必每行都重复场景名，多场景才加前缀。
+            const std::string node_title = node.title.empty() ? node.id : node.title;
+            row.title = project_.scenes.size() > 1 ? scene_title + " · " + node_title
+                                                   : node_title;
+            row.detail = seen ? "已到达" : "未到达";
+            row.unlocked = seen;
+            if (seen) ++visited;
+            rows.push_back(std::move(row));
+        }
+    }
+    if (completion_percent != nullptr) {
+        *completion_percent = rows.empty()
+                                  ? 0
+                                  : static_cast<int>(visited * 100 / static_cast<int>(rows.size()));
+    }
+    return rows;
+}
+
+// ---------------------------------------------------------------------------
+// 存读档
+// ---------------------------------------------------------------------------
+
+void PlayerApp::save_slot(int slot) {
+    if (runner_ == nullptr) return;
+    const std::string error = game::save_runner_to_slot(saves_, slot, project_.name, *runner_);
+    notify(error.empty() ? ("已存档到槽位 " + std::to_string(slot))
+                         : ("存档失败: " + error));
+}
+
+bool PlayerApp::load_slot(int slot) {
+    if (runner_ == nullptr) runner_ = std::make_unique<game::StoryRunner>(project_);
+    const std::string error = game::load_runner_from_slot(saves_, slot, *runner_, project_.name);
+    if (!error.empty()) {
+        notify("读档失败: " + error);
+        return false;
+    }
+    stage_.set_state(&runner_->state());
+    end_card_shown_ = false;
+    marked_serial_ = 0;
+    // 读档落到某节点后，自动存档应重新对齐到该节点，否则下一帧会立刻覆盖自动档。
+    last_auto_node_ = runner_->node_id();
+    notify("已读档自槽位 " + std::to_string(slot));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 设置与已读标记（与编辑器同一套语义，见 editor_app.cpp 的对应实现）
+// ---------------------------------------------------------------------------
+
+void PlayerApp::notify(const std::string& message) {
+    splash_message_ = message;
+    splash_timer_ = 4.0f;
+}
+
+void PlayerApp::load_settings() {
+    std::string error;
+    settings_ = game::GameSettings::load_from_file("saves/settings.json", &error);
+    if (!error.empty()) notify("设置读取: " + error);
+}
+
+void PlayerApp::apply_settings() {
+    settings_.clamp();
+    game::apply_settings_to_runtime(settings_, stage_, audio_);
+}
+
+void PlayerApp::persist_settings() {
+    std::string error;
+    if (!settings_.save_to_file("saves/settings.json", &error)) {
+        notify("设置保存失败: " + error);
+    }
+}
+
+void PlayerApp::load_read_marks() {
+    read_marks_.load("saves/read_marks.json");
+}
+
+void PlayerApp::persist_read_marks() {
+    read_marks_.commit_session();
+    read_marks_.persist("saves/read_marks.json");
+}
+
+// ---------------------------------------------------------------------------
+// 主循环
+// ---------------------------------------------------------------------------
+
+void PlayerApp::run() {
+    if (!host_.ready()) return;
+
+    bool running = true;
+    SDL_Event event;
+    while (running) {
+        const float now = static_cast<float>(SDL_GetTicks()) / 1000.0f;
+        const float dt = last_frame_time_ == 0.0f ? 1.0f / 60.0f : (now - last_frame_time_);
+        last_frame_time_ = now;
+
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            handle_event(event, &running);
+        }
+
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        skip_held_ = keys != nullptr
+            && (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]);
+
+        // 提示自动消退：否则「已存档到槽位 3」会一直贴在右上角。
+        if (splash_timer_ > 0.0f) {
+            splash_timer_ -= dt;
+            if (splash_timer_ <= 0.0f) splash_message_.clear();
+        }
+
+        audio_.tick();
+        update(std::min(dt, 0.1f));
+        // 演出时钟推进：雪粒子位置由 snow_time_ 解析算出（确定性，同 t 可复现）。
+        snow_time_ += std::min(dt, 0.1f);
+
+        host_.begin_frame();
+        draw();
+        host_.end_frame(theme_.color(gal::ui::ThemeColor::BgApp));
+    }
+}
+
+} // namespace gal::player

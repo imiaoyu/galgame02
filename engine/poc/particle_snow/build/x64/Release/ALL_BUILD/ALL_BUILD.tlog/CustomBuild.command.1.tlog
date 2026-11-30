@@ -1,0 +1,10 @@
+^G:\CODE\GALGAME02\ENGINE\POC\PARTICLE_SNOW\CMAKELISTS.TXT
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SG:/code/galgame02/engine/poc/particle_snow -BG:/code/galgame02/engine/poc/particle_snow/build --check-stamp-file G:/code/galgame02/engine/poc/particle_snow/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

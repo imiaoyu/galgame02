@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>竖排标点旋转 · GPU 实机验证</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>竖排标点：真实字形 90° 旋转（GPU 实机截图）</h1>
+  <p class="sub">左侧竖排 + 右侧横排对照 + 底部标注。句号「。」转到底部小圆圈、括号/引号按日式竖排转向。</p>
+  <img src="vpunct_gpu.png" alt="竖排标点 GPU 截图">
+  <p class="note">
+    实现：ImGui AddText 把字形写成 4 顶点四边形，绘制后对这 4 顶点绕自身中心旋转 90°（UV 不动）＝旋转字形贴图。<br>
+    横排分支恒为 VertPunct::None，零回归。已做：句号/顿号 + 括号/引号（中日各型）。<br>
+    未做（诚实）：省略号「…」理想是上下堆叠、破折号「—」理想是竖线，整字形旋转会得到错误朝向，留待 shaping 库 vert 替换字形特性。
+  </p>
+</body>
+</html>

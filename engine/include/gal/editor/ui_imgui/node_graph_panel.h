@@ -1,0 +1,125 @@
+#pragma once
+
+#include "gal/editor/core/app_context.h"
+#include "gal/editor/panel/panel.h"
+#include "gal/editor/ui_imgui/node_link_edit.h"
+#include "gal/ir/ir_document.h"
+
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace gal::editor::ui_imgui {
+
+// 节点图面板：用 ImGui DrawList 在 InvisibleButton 捕获的区域内自绘场景节点与连线。
+//
+// 数据是唯一权威源：面板只持有 Project*，不缓存任何节点数据。
+// 拖拽节点时位移暂存于临时变量，鼠标释放时通过 MoveNodeCommand 写回 IR（可撤销）。
+// 选中语义：按 node_id（scene_id + node_id）选中与比对，走 core::select_node /
+// core::selected_node_id，与工程树 / 校验面板 / Inspector / 剧情编辑同一口径。
+// 不再用"下标派生的 EntityId"判定选中态——下标在节点增删 / 撤销后会漂移，
+// 按 node_id 比对才能保证选中框稳定套在同一个节点上。
+class NodeGraphPanel : public panel::Panel {
+public:
+    explicit NodeGraphPanel(gal::ir::Project* project);
+
+    panel::PanelId id() const override { return panel::PanelId::NodeGraph; }
+    std::string_view title() const override { return "节点图"; }
+
+    void draw(core::AppContext& context) override;
+
+    // "从此节点开始运行"：由 app 层注入（进入游戏模式并从该节点开始）。
+    void set_run_from_node(std::function<void(const std::string&, const std::string&)> callback) {
+        run_from_node_ = std::move(callback);
+    }
+
+    // 请求把视图聚焦到某个节点（工程树双击、校验面板定位时用）。
+    void request_focus(std::size_t node_index) { focus_request_ = static_cast<int>(node_index) + 1; }
+
+    // 菜单 / 快捷键新增节点：放在当前视图中心，避免落在看不见的坐标上。
+    void add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type);
+
+private:
+    gal::ir::Scene* current_scene(const core::AppContext& context) const;
+
+    gal::ir::Project* project_ = nullptr;
+    std::function<void(const std::string&, const std::string&)> run_from_node_;
+
+    // 待聚焦节点：EntityId（下标+1），0 表示无请求；处理完清零。
+    int focus_request_ = 0;
+
+    // 上一帧画布尺寸（世界坐标 <-> 屏幕坐标换算需要），用于"视图中心新增节点"。
+    float canvas_w_ = 0.0f;
+    float canvas_h_ = 0.0f;
+
+    // 视图状态（纯 UI 状态，不进 IR）
+    float pan_x_ = 0.0f;
+    float pan_y_ = 0.0f;
+    float zoom_ = 1.0f;
+
+    // 节点拖拽：drag_node_ = 被抓住的节点在 scene->nodes 中的索引，-1 表示未拖拽；
+    // drag_group_ 是本次拖拽实际移动的节点下标（单选时只有 1 个，多选时整组）。
+    int drag_node_ = -1;
+    float drag_off_x_ = 0.0f;
+    float drag_off_y_ = 0.0f;
+    std::vector<std::size_t> drag_group_;
+
+    // ---- 框选（marquee）----
+    // 在空白画布按住左键拖动时激活；起点 / 终点都是屏幕坐标。
+    // 松开时按"节点矩形与框相交即选中"的规则落选区（部分压线也算，比完全包含友好）。
+    bool marquee_active_ = false;
+    float marquee_start_x_ = 0.0f;
+    float marquee_start_y_ = 0.0f;
+    float marquee_end_x_ = 0.0f;
+    float marquee_end_y_ = 0.0f;
+
+    // ---- 批量删除确认 ----
+    // Del / 右键菜单触发；若待删节点还有别的节点跳转指向它们，先弹确认再执行。
+    bool batch_delete_pending_ = false;
+    std::vector<std::size_t> batch_delete_indices_; // 确认快照，防菜单跨帧期间场景变化
+    int batch_delete_ref_count_ = 0;
+
+    // 画布平移拖拽
+    bool panning_ = false;
+
+    // 右键手势双义：短按弹上下文菜单、长按/按住拖动平移画布。
+    // right_maybe_pan_ = 右键已按下但还没判定（移动未超阈值）；一旦移动超过阈值即转
+    // right_panning_ 进入平移并抑制本次菜单；若原地松开则当点击弹菜单。
+    bool right_maybe_pan_ = false;
+    bool right_panning_ = false;
+    float right_drag_sq_ = 0.0f; // 右键按住期间的累计位移平方，区分"拖回原点才松手"与真点击
+
+    // 右键菜单：记录按下位置，仅在"按下 -> 松开且几乎未移动"时视为有效点击
+    bool right_pressed_ = false;
+    float right_press_x_ = 0.0f;
+    float right_press_y_ = 0.0f;
+
+    // 右键点击时的上下文：-1 表示点在空白处，否则为 scene->nodes 中的索引
+    int context_node_ = -1;
+    float context_editor_x_ = 0.0f;
+    float context_editor_y_ = 0.0f;
+
+    // 删除确认：点击"删除此节点"后先在弹窗内显示引用警告，再执行删除
+    bool confirm_delete_ = false;
+    int delete_ref_count_ = 0;
+
+    // ---- 连线编辑（画布拖拽建连）----
+    // 拖拽中：link_dragging_ 表示当前有拖拽；记录源节点下标、源端口序号、方向与光标屏幕坐标。
+    bool link_dragging_ = false;
+    int link_drag_node_ = -1;        // 按下端口的节点下标，-1 表示无
+    std::size_t link_drag_slot_ = 0; // 按下的输出口序号（从输入口发起时无意义）
+    bool link_drag_from_input_ = false; // true = 从输入口反向拖到某个源节点
+    float link_drag_mx_ = 0.0f;
+    float link_drag_my_ = 0.0f;
+
+    // 拖到目标上但存在多个出口（多选项 / 条件真假）时，先记住这次连线，
+    // 在 PopClipRect 之后弹小菜单让作者挑"连到哪个口"。见 node_link_edit.h 的 PendingLink。
+    std::optional<PendingLink> pending_link_;
+    bool link_menu_opened_ = false; // 本帧已 OpenPopup，下一帧起 BeginPopup 才有效
+};
+
+} // namespace gal::editor::ui_imgui

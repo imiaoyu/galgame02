@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>自研滤镜后处理 PoC · 原图 vs 各滤镜</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>自研滤镜后处理 PoC（不用 Skia，自研算法）</h1>
+  <p class="sub">2×N 拼图：原图 + 高斯模糊 / 景深 / 色偏(暖) / 暗角 / 旧照。全部确定性纯函数。</p>
+  <img src="filters_overview.png" alt="滤镜对比拼图">
+  <p class="note">
+    量化验证：模糊后边缘梯度 P99 173→14（真糊）；景深顶部清晰度不变、下部变糊；暗角角块均亮 78→12（真压角）；色偏 R↑B↓（真偏暖）。<br>
+    这些 CPU 算法将来 1:1 映射到 GPU 片元着色器（模糊=多次纹理采样加权、色偏/暗角=逐像素乘系数），CPU 调好的参数即 GPU 的 uniform。<br>
+    当前为 CPU 等价算法离线验证（证明滤镜数学正确 + 视觉有效），未跑 GPU/未接主工程。
+  </p>
+</body>
+</html>

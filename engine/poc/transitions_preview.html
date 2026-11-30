@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>场景转场 PoC · 各转场 t=0.5 对比</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>场景转场 PoC · 6 种转场（过渡中段 t=0.5）</h1>
+  <p class="sub">从左到右：fade 淡入淡出（黑场）/ dissolve 溶解（颗粒）/ wipe 擦除（左夜右日）/ wipe_center 中心擦除 / flash 闪白 / shake 震动。场景 A=日空，B=夜空。</p>
+  <img src="transitions_overview.png" alt="转场对比拼图">
+  <p class="note">
+    确定性：转场帧 = (A, B, t, seed) 纯函数，溶解掩码固定种子生成一次复用 → 存档/回看可复现。程序内置可复现性自检（同 t 算两遍逐字节比较，全部 IDENTICAL pass）。<br>
+    当前为 CPU 软件光栅化离线验证（证明转场算法正确 + 视觉可见），未接 GPU/主工程。
+  </p>
+</body>
+</html>

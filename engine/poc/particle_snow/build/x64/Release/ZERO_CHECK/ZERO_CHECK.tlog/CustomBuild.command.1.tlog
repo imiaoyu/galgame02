@@ -1,0 +1,10 @@
+^G:\CODE\GALGAME02\ENGINE\POC\PARTICLE_SNOW\BUILD\CMAKEFILES\7FE9D2C70BABBE3D6C2239871231AF6A\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SG:/code/galgame02/engine/poc/particle_snow -BG:/code/galgame02/engine/poc/particle_snow/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file G:/code/galgame02/engine/poc/particle_snow/build/poc_particle_snow.slnx
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

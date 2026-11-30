@@ -1,0 +1,43 @@
+# ── 构建产物（绝不提交）──────────────────────────────
+engine/build/
+engine/build-app/
+engine/build-release/
+engine/build_app/
+engine/dist/
+engine/probe_saves/
+load_probe.obj
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# ── 运行/测试生成的存档与临时输出 ─────────────────────
+engine/test_saves/
+engine/test_saves_auto/
+engine/test_saves_filter/
+engine/test_saves_snapshot/
+test_saves/
+test_saves_auto/
+test_saves_filter/
+test_saves_snapshot/
+engine/editor.log
+imgui.ini
+
+# ── PoC 生成的 PNG（离线渲染产物，非源码）─────────────
+# 保留源码与预览 HTML；截图产物不入库
+engine/poc/**/*.png
+
+# ── PoC out 目录的 DLL 副本 / 构建产物（Skia/SDL3 拷贝）──
+engine/poc/**/out/
+engine/poc/**/build/
+engine/poc/**/build_poc/
+
+# ── 工具/IDE 本地数据 ────────────────────────────────
+.workbuddy/
+*.user
+*.suo
+.vs/
+.idea/
+
+# ── SDL3.dll 等会被 build POST_BUILD 复制到源码树的情况 ─
+engine/SDL3.dll
