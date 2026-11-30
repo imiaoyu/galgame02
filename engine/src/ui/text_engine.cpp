@@ -54,15 +54,10 @@ bool is_forbidden_head(const std::string& cp) {
 // 竖排时需要按日式惯例做 90° 旋转的标点。
 // 「、」「。」横排时小圆圈落在字格左下，旋转 90°（顺时针）后转到右上，
 // 这正是日式竖排的视觉惯例；各类括号在竖排里同样按 90° 旋转呈现。
-// 破折号「—」横排是一条横线，旋转 90° 后成为竖线，正是日式竖排的呈现，
-// 因此同样走 Rotate 路径（复用顶点旋转逻辑，横线转竖线方向正确）。
 // 返回 true 表示该字形需要整体旋转 90° 后绘制（用真实字形，而非小圆点近似）。
 bool is_vertical_rotated_punct(const std::string& cp) {
     // 最高优先级：句号 / 顿号（高频，必须做对）
     if (cp == "、" || cp == "。") return true;
-    // 破折号：横线旋转 90° 成竖线（方向正确，走通用 Rotate）。
-    // U+2014 EM DASH「—」、U+2015 HORIZONTAL BAR「―」。
-    if (cp == "—" || cp == "―") return true;
     // 成对括号 / 引号：竖排时统一旋转 90°
     static const char* const kBrackets[] = {
         "（", "）", "「", "」", "『", "』", "【", "】",
@@ -76,10 +71,19 @@ bool is_vertical_rotated_punct(const std::string& cp) {
 }
 
 // 竖排时需要画成竖向点列的省略号。
-// 日式竖排惯例：省略号竖着堆叠成 6 个点（两个「…」上下排），而非横排的一行三点。
+// 日式竖排惯例：省略号竖着堆叠成 6 个点（两个「…」即两组「‥」上下排），
+// 点小而居中于字格、间距均匀，而非横排的一行三点。
 // 整字形旋转会得到横向三点（朝向错误），所以这里单独识别，走 Ellipsis 专用绘制。
 bool is_vertical_ellipsis(const std::string& cp) {
     return cp == "…" || cp == "⋯"; // U+2026 省略号 / U+22EF 中点省略号
+}
+
+// 竖排时的破折号：日式竖排惯例是画一条居中的竖线（长度约等于一个字格高）。
+// 若走整字形旋转，得到的竖线长度/居中取决于该字体「—」字形的实际墨迹宽度和
+// 基线位置（很多字体里 em dash 并不占满字格、也不一定垂直居中），结果不稳定。
+// 因此单独识别，走 Dash 专用绘制，直接画一条可控长度、居中的竖线。
+bool is_vertical_dash(const std::string& cp) {
+    return cp == "—" || cp == "―"; // U+2014 EM DASH / U+2015 HORIZONTAL BAR
 }
 
 // 连续的点字符（「.」「。」「·」「･」）可用于拼出「...」「。。。」形式的省略号。
@@ -99,6 +103,7 @@ struct CpInfo {
 
 TextEngine::VertPunct TextEngine::vertical_punct(const std::string& codepoint) {
     if (is_vertical_ellipsis(codepoint)) return VertPunct::Ellipsis;
+    if (is_vertical_dash(codepoint)) return VertPunct::Dash;
     return is_vertical_rotated_punct(codepoint) ? VertPunct::Rotate : VertPunct::None;
 }
 
@@ -290,16 +295,37 @@ void TextEngine::draw(ImDrawList* dl, ImVec2 origin, ImVec2 max_size, ImU32 colo
 
         if (g.vert_punct == TextEngine::VertPunct::Ellipsis) {
             // 竖排省略号「…」：日式惯例是把省略号竖着堆叠成 6 个点（两个「…」
-            // 上下排），而非横排的一行三点。整字形旋转会得到横向三点（朝向错误），
-            // 所以这里不画原字形，改用 6 个小圆点在字格内竖向排成一列，居中于列中线。
-            const float dot_r = cell * 0.075f;
-            const float cx = px + g.advance * 0.5f;
-            const float top = py + cell * 0.18f;
-            const float step = (cell * 0.64f) / 5.0f; // 6 点均分上下跨度
+            // 即两组「‥」上下排），而非横排的一行三点。整字形旋转会得到横向三点
+            // （朝向错误），所以这里不画原字形，改用 6 个小圆点在字格内竖向排成一列。
+            // 几何要点：
+            //   - 水平居中：用列宽 line_pitch（而非字体 advance）定位列中线，
+            //     保证点列居中于字格、且不随字体度量漂移；
+            //   - 垂直居中：6 点落在字格纵向中段（上下各留 20% 边距），整体居中；
+            //   - 等距：6 点在跨度内均分，间距 = span/5；
+            //   - 随字号缩放：点半径、跨度都按 cell（=font_size）比例取值。
+            const float dot_r = cell * 0.065f;
+            const float cx = px + line_pitch * 0.5f;
+            const float top = py + cell * 0.20f;
+            const float span = cell * 0.60f;          // 6 点纵向跨度（居中于字格）
+            const float step = span / 5.0f;           // 6 点均分，等距
             for (int d = 0; d < 6; ++d) {
                 const float dy = top + static_cast<float>(d) * step;
                 dl->AddCircleFilled(ImVec2(cx, dy), dot_r, color, 12);
             }
+        } else if (g.vert_punct == TextEngine::VertPunct::Dash) {
+            // 竖排破折号「—」：日式竖排惯例是一条居中的竖线。不旋转整字形——
+            // 旋转后竖线的长度/居中取决于该字体 em dash 字形的实际墨迹宽度和基线，
+            // 很多字体里它不占满字格也不垂直居中，结果不稳定。这里直接画一条：
+            //   - 水平居中于列中线（用 line_pitch 定位，不依赖字体 advance）；
+            //   - 长度约等于字格高（覆盖整个 cell，这样连续的「――」首尾相接连成
+            //     一条线，符合日式惯例）；线端用圆帽并各内收半个线宽，视觉长度
+            //     ≈ 0.9 字格，不会显得出头；
+            //   - 线宽、长度都按 cell 比例取值，随字号缩放。
+            const float thickness = cell * 0.085f;
+            const float cx = px + line_pitch * 0.5f;
+            const float y0 = py + thickness * 0.5f;
+            const float y1 = py + cell - thickness * 0.5f;
+            dl->AddLine(ImVec2(cx, y0), ImVec2(cx, y1), color, thickness);
         } else if (g.vert_punct == TextEngine::VertPunct::Rotate) {
             // 竖排标点：先用真实字形正常绘制，再把刚写入的顶点绕自身中心旋转 90°（顺时针）。
             // 这样「、」「。」的小圆圈会转到字格右上，「「」」等括号也按日式竖排惯例转向，

@@ -14,6 +14,7 @@
 // ---------------------------------------------------------------------------
 
 #include "gal/game/story_runner.h"
+#include "gal/ui/screen_filter.h"
 #include "gal/ui/theme.h"
 #include "gal/ui/transition.h"
 #include "gal/ui/ui_layout.h"
@@ -129,6 +130,16 @@ public:
     bool auto_mode() const { return auto_mode_; }
     void set_auto_delay(float seconds);    // 默认 1.2
 
+    // ---- 全屏滤镜（见 gal/ui/screen_filter.h）。----
+    // 确定性：参数由宿主一次性注入，draw 每帧只读、不含随机/跨帧累积。
+    // 默认 = 极轻微暗角 + 其余关闭，不改变现有观感。改参数即置脏，背景模糊/景深
+    // 下一帧按新参数重算（背景纹理按 id + 参数缓存，静态背景下稳态零重算）。
+    void set_filter_settings(const gal::ui::ScreenFilterSettings& s) {
+        filter_ = s;
+        filter_dirty_ = true;
+    }
+    const gal::ui::ScreenFilterSettings& filter_settings() const { return filter_; }
+
     // ---- 选项键盘导航（由上层 SDL 事件里调用；内部只记录高亮，不消费事件）----
     // 相对移动当前高亮选项；delta>0 向下、<0 向上，循环回绕。无选项时为空操作。
     void move_choice_selection(int delta);
@@ -170,6 +181,31 @@ private:
     SceneTransition transition_;
     // 上一帧画出的背景资源 id：与本帧不同即触发一次转场。
     std::string last_drawn_background_;
+
+    // -----------------------------------------------------------------------
+    // 背景模糊 / 景深（路线乙）：对背景纹理做 CPU 卷积后上传工作纹理。
+    // 复用场景转场的回读/上传设施（read_texture_downsampled / upload_rgba_texture）。
+    // galgame 背景是静态的：按 (背景 id + 滤镜参数) 缓存一次卷积结果，稳态每帧只
+    // AddImage 缓存纹理（零重算、零回读）。背景切换或参数变化才重算一次。
+    // 默认关闭；打开后背景会从占位渐变切换为「真实贴图的模糊/景深版」（opt-in）。
+    // -----------------------------------------------------------------------
+    struct BackgroundFilter {
+        bool active = false;
+        std::string source_bg;            // 已处理的背景 id（缓存命中判断）
+        int work_w = 0, work_h = 0;       // 处理工作分辨率
+        unsigned int work_texture = 0;    // 卷积结果上传的 GL 纹理
+        int work_tex_w = 0, work_tex_h = 0;
+        int  last_radius = -1;            // 上次处理用的参数（变化即重算）
+        float last_sigma = -1.0f;
+        bool last_dof = false;
+        float last_focus = -1.0f;
+    };
+    BackgroundFilter bg_filter_;
+    void release_background_filter();
+
+    // 全屏滤镜参数（宿主注入，draw 只读）+ 脏标记（参数变化触发背景滤镜重算）。
+    gal::ui::ScreenFilterSettings filter_;
+    bool filter_dirty_ = true;
     // 推进转场计时（update 调用）；到时结束并释放混合资源。
     void update_transition(float dt_seconds);
     // 释放工作纹理与混合缓冲（转场结束/背景无变化时；display_texture 保留供续接）。

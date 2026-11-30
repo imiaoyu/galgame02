@@ -359,6 +359,98 @@ void scene_transition_work_size(float stage_w, float stage_h, int& out_w, int& o
 }
 
 // ---------------------------------------------------------------------------
+// 全屏滤镜接入辅助（纯算法见 gal/ui/screen_filter.h）。
+// ---------------------------------------------------------------------------
+
+// 暗角：在舞台矩形上叠一层「径向压暗」渐变（路线甲，零回读零上传）。
+// 实现：以舞台中心为圆心、半对角线为半径，画同心环三角扇；每个顶点为黑色、
+// alpha = 255*strength*smoothstep(inner,outer,d_norm)，中心 alpha=0，越靠外越暗。
+// 逐环分段线性逼近 PoC 的 smoothstep 曲线；圆盘覆盖整个舞台并被 clip 到舞台内。
+// 顶点/索引数固定（kVignetteRings × kVignetteSegs），确定性、每帧开销可忽略。
+constexpr int kVignetteRings = 10;
+constexpr int kVignetteSegs = 40;
+
+void add_vignette_overlay(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
+                          const gal::ui::ScreenFilterSettings& f) {
+    if (dl == nullptr || !f.vignette_enabled) return;
+    const float strength = std::min(1.0f, std::max(0.0f, f.vignette_strength));
+    if (strength <= 0.0f) return;
+    const float cx = (p_min.x + p_max.x) * 0.5f;
+    const float cy = (p_min.y + p_max.y) * 0.5f;
+    const float half_w = (p_max.x - p_min.x) * 0.5f;
+    const float half_h = (p_max.y - p_min.y) * 0.5f;
+    const float maxd = std::sqrt(half_w * half_w + half_h * half_h); // 半对角线
+    if (maxd <= 0.0f) return;
+
+    // clip 到舞台矩形，避免圆盘溢出到信箱区/窗口其它区域。
+    dl->PushClipRect(p_min, p_max, true);
+
+    const int vtx_count = 1 + kVignetteRings * kVignetteSegs;
+    const int idx_count = kVignetteSegs * 3 + (kVignetteRings - 1) * kVignetteSegs * 6;
+    dl->PrimReserve(idx_count, vtx_count);
+
+    const ImVec2 uv(0.0f, 0.0f);
+    dl->PrimWriteVtx(ImVec2(cx, cy), uv, IM_COL32(0, 0, 0, 0)); // 中心不压暗
+    for (int r = 1; r <= kVignetteRings; ++r) {
+        const float fr = float(r) / float(kVignetteRings);   // 半径比例 0..1
+        const float d_norm = fr;                             // = 距离 / 半对角线
+        const float fac = gal::ui::vignette_factor(d_norm, strength,
+                                                   f.vignette_inner, f.vignette_outer);
+        const int alpha = static_cast<int>((1.0f - fac) * 255.0f + 0.5f);
+        const ImU32 col = IM_COL32(0, 0, 0, alpha);
+        const float radius = fr * maxd;
+        for (int s = 0; s < kVignetteSegs; ++s) {
+            const float a = float(s) / float(kVignetteSegs) * 6.2831853f;
+            dl->PrimWriteVtx(ImVec2(cx + std::cos(a) * radius,
+                                    cy + std::sin(a) * radius), uv, col);
+        }
+    }
+    // 中心扇 -> 第 1 环
+    for (int s = 0; s < kVignetteSegs; ++s) {
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(0));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(1 + s));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(1 + (s + 1) % kVignetteSegs));
+    }
+    // 相邻环之间的四边形带
+    for (int r = 0; r < kVignetteRings - 1; ++r) {
+        const int base_a = 1 + r * kVignetteSegs;
+        const int base_b = 1 + (r + 1) * kVignetteSegs;
+        for (int s = 0; s < kVignetteSegs; ++s) {
+            const ImDrawIdx a0 = static_cast<ImDrawIdx>(base_a + s);
+            const ImDrawIdx a1 = static_cast<ImDrawIdx>(base_a + (s + 1) % kVignetteSegs);
+            const ImDrawIdx b0 = static_cast<ImDrawIdx>(base_b + s);
+            const ImDrawIdx b1 = static_cast<ImDrawIdx>(base_b + (s + 1) % kVignetteSegs);
+            dl->PrimWriteIdx(a0); dl->PrimWriteIdx(b0); dl->PrimWriteIdx(b1);
+            dl->PrimWriteIdx(a0); dl->PrimWriteIdx(b1); dl->PrimWriteIdx(a1);
+        }
+    }
+    dl->PopClipRect();
+}
+
+// 色偏：把一个 ImU32 颜色按 (grade_r,grade_g,grade_b) 归一化后逐通道乘。
+// 未启用时原样返回。仅作用于背景/立绘，不碰对白文字（保持可读）。
+ImU32 grade_color(ImU32 col, const gal::ui::ScreenFilterSettings& f) {
+    if (!f.grade_enabled) return col;
+    float nr, ng, nb;
+    gal::ui::normalized_grade(f.grade_r, f.grade_g, f.grade_b, nr, ng, nb);
+    const int r = static_cast<int>(float((col >> IM_COL32_R_SHIFT) & 0xFF) * nr + 0.5f);
+    const int g = static_cast<int>(float((col >> IM_COL32_G_SHIFT) & 0xFF) * ng + 0.5f);
+    const int b = static_cast<int>(float((col >> IM_COL32_B_SHIFT) & 0xFF) * nb + 0.5f);
+    const int a = static_cast<int>((col >> IM_COL32_A_SHIFT) & 0xFF);
+    return IM_COL32(std::min(255, r), std::min(255, g), std::min(255, b), a);
+}
+
+// 色偏：用于 AddImage 的 tint（白 = 不变）。归一化后乘到 0..255 逐通道。
+ImU32 grade_image_tint(const gal::ui::ScreenFilterSettings& f) {
+    if (!f.grade_enabled) return IM_COL32(255, 255, 255, 255);
+    float nr, ng, nb;
+    gal::ui::normalized_grade(f.grade_r, f.grade_g, f.grade_b, nr, ng, nb);
+    return IM_COL32(static_cast<int>(nr * 255.0f + 0.5f),
+                    static_cast<int>(ng * 255.0f + 0.5f),
+                    static_cast<int>(nb * 255.0f + 0.5f), 255);
+}
+
+// ---------------------------------------------------------------------------
 // Summer Pockets 扁平样式的矢量装饰（近似即可，不复刻原始素材）。
 // ---------------------------------------------------------------------------
 
@@ -783,6 +875,7 @@ void RuntimeStage::advance_sprite_visuals(float dt_seconds) {
 RuntimeStage::~RuntimeStage() {
     reset_transition();
     release_display_texture();
+    release_background_filter();
 }
 
 // 释放工作纹理与混合缓冲；display_texture 保留（下一帧/下一次转场还要续接它）。
@@ -814,6 +907,25 @@ void RuntimeStage::release_display_texture() {
     transition_.display_h = 0;
     transition_.work_tex_w = 0;
     transition_.work_tex_h = 0;
+}
+
+// 释放背景模糊/景深的工作纹理与缓冲（滤镜关闭或析构时）。转场用的工作纹理是
+// transition_ 自己的，与本函数无关，互不影响。
+void RuntimeStage::release_background_filter() {
+    if (bg_filter_.work_texture != 0) {
+        glDeleteTextures(1, &bg_filter_.work_texture);
+        bg_filter_.work_texture = 0;
+    }
+    bg_filter_.active = false;
+    bg_filter_.source_bg.clear();
+    bg_filter_.work_w = 0;
+    bg_filter_.work_h = 0;
+    bg_filter_.work_tex_w = 0;
+    bg_filter_.work_tex_h = 0;
+    bg_filter_.last_radius = -1;
+    bg_filter_.last_sigma = -1.0f;
+    bg_filter_.last_dof = false;
+    bg_filter_.last_focus = -1.0f;
 }
 
 // 推进转场进度。t 由演出确定性时钟驱动：只按上层传入的 dt 累加（上层已 clamp），
@@ -1118,18 +1230,88 @@ void RuntimeStage::draw() {
         transition_.display_w = transition_.work_w;
         transition_.display_h = transition_.work_h;
         const ImTextureID blend_id = static_cast<ImTextureID>(transition_.work_texture);
-        dl->AddImage(blend_id, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+        dl->AddImage(blend_id, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
+                     grade_image_tint(filter_));
         background_is_real = true;
+    }
+    // 路线乙：背景模糊 / 景深（默认关闭）。打开后用真实背景贴图的 CPU 卷积结果
+    // 替代占位渐变（背景静态：按 id+参数缓存，稳态零重算零回读）。转场进行中让位
+    // 给转场混合（上面 background_is_real 已为 true），不与 transition_ 抢背景绘制。
+    if (!filter_.blur_enabled && !filter_.dof_enabled && bg_filter_.active) {
+        release_background_filter(); // 滤镜全关 -> 释放工作纹理，回到原占位渐变观感
+    }
+    if (!background_is_real &&
+        (filter_.blur_enabled || filter_.dof_enabled) &&
+        state_ && !state_->background_resource.empty() && texture_lookup_) {
+        const StageTexture bg_tex = texture_lookup_(state_->background_resource);
+        if (bg_tex.valid()) {
+            const bool params_changed =
+                bg_filter_.last_radius != filter_.blur_radius ||
+                bg_filter_.last_sigma != filter_.blur_sigma ||
+                bg_filter_.last_dof != filter_.dof_enabled ||
+                bg_filter_.last_focus != filter_.dof_focus;
+            if (!bg_filter_.active || bg_filter_.source_bg != state_->background_resource ||
+                params_changed || filter_dirty_) {
+                int work_w = 0, work_h = 0;
+                scene_transition_work_size(stage_w, stage_h, work_w, work_h);
+                std::vector<uint8_t> src;
+                if (read_texture_downsampled(bg_tex.gl_texture, bg_tex.width,
+                                             bg_tex.height, work_w, work_h, src)) {
+                    std::vector<uint8_t> processed;
+                    if (filter_.dof_enabled) {
+                        gal::ui::depth_of_field_rgba(src.data(), work_w, work_h,
+                                                     filter_.dof_focus, processed);
+                    } else {
+                        gal::ui::gaussian_blur_rgba(src.data(), work_w, work_h,
+                                                    filter_.blur_radius,
+                                                    filter_.blur_sigma, processed);
+                    }
+                    if (bg_filter_.work_tex_w != work_w ||
+                        bg_filter_.work_tex_h != work_h) {
+                        if (bg_filter_.work_texture != 0) {
+                            glDeleteTextures(1, &bg_filter_.work_texture);
+                            bg_filter_.work_texture = 0;
+                        }
+                        bg_filter_.work_texture = create_rgba_texture(work_w, work_h);
+                        bg_filter_.work_tex_w = work_w;
+                        bg_filter_.work_tex_h = work_h;
+                    }
+                    if (bg_filter_.work_texture != 0) {
+                        upload_rgba_texture(bg_filter_.work_texture, work_w, work_h,
+                                            processed.data());
+                        bg_filter_.active = true;
+                        bg_filter_.source_bg = state_->background_resource;
+                        bg_filter_.work_w = work_w;
+                        bg_filter_.work_h = work_h;
+                        bg_filter_.last_radius = filter_.blur_radius;
+                        bg_filter_.last_sigma = filter_.blur_sigma;
+                        bg_filter_.last_dof = filter_.dof_enabled;
+                        bg_filter_.last_focus = filter_.dof_focus;
+                    }
+                }
+                filter_dirty_ = false;
+            }
+            if (bg_filter_.active && bg_filter_.work_texture != 0) {
+                const ImTextureID tid =
+                    static_cast<ImTextureID>(bg_filter_.work_texture);
+                dl->AddImage(tid, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
+                             grade_image_tint(filter_));
+                background_is_real = true;
+            }
+        }
     }
     if (!background_is_real) {
         if (state_ && !state_->background_resource.empty()) {
             const ImU32* tint = find_tint(state_->background_resource);
             const Gradient g = tint ? gradient_from_tint(*tint)
                                     : gradient_from_hash(hash_id(state_->background_resource));
-            dl->AddRectFilledMultiColor(p_min, p_max, g.upper_left, g.upper_right,
-                                        g.lower_right, g.lower_left);
+            // 色偏：渐变占位背景也按 grade 系数逐通道乘（路线甲，零回读）。
+            dl->AddRectFilledMultiColor(p_min, p_max, grade_color(g.upper_left, filter_),
+                                        grade_color(g.upper_right, filter_),
+                                        grade_color(g.lower_right, filter_),
+                                        grade_color(g.lower_left, filter_));
         } else {
-            dl->AddRectFilled(p_min, p_max, IM_COL32(38, 40, 46, 255));
+            dl->AddRectFilled(p_min, p_max, grade_color(IM_COL32(38, 40, 46, 255), filter_));
         }
     }
 
@@ -1167,16 +1349,23 @@ void RuntimeStage::draw() {
                     const ImVec2 f_min(cx - figure_w * 0.5f, p_min.y + stage_h * 0.94f - figure_h + bob);
                     const ImVec2 f_max(cx + figure_w * 0.5f, p_min.y + stage_h * 0.94f + bob);
                     const ImTextureID tex_id = static_cast<ImTextureID>(tex.gl_texture);
+                    // 色偏：立绘 tint 逐通道乘 grade 系数（保留 PNG alpha）。
+                    ImU32 sprite_tint = grade_image_tint(filter_);
+                    sprite_tint = (sprite_tint & 0x00FFFFFFu) |
+                                  (static_cast<ImU32>(a255) << IM_COL32_A_SHIFT);
                     dl->AddImage(tex_id, f_min, f_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
-                                 IM_COL32(255, 255, 255, a255));
+                                 sprite_tint);
                     return;
                 }
             }
             // 占位剪影：按状态 alpha 缩放填充与描边透明度。
             const ImU32* tint = find_tint(resource_id);
-            const ImU32 fill = tint ? with_alpha(*tint, a255 * 200 / 255)
-                                    : figure_color_from_hash(hash_id(resource_id), a255 * 175 / 255);
-            const ImU32 edge = with_alpha(scaled_rgb(fill, 1.18f), a255 * 215 / 255);
+            const ImU32 fill = grade_color(
+                tint ? with_alpha(*tint, a255 * 200 / 255)
+                     : figure_color_from_hash(hash_id(resource_id), a255 * 175 / 255),
+                filter_);
+            const ImU32 edge = grade_color(
+                with_alpha(scaled_rgb(fill, 1.18f), a255 * 215 / 255), filter_);
 
             const ImVec2 body_min(cx - body_w * 0.5f, body_bottom - body_h + bob);
             const ImVec2 body_max(cx + body_w * 0.5f, body_bottom + bob);
@@ -1222,6 +1411,14 @@ void RuntimeStage::draw() {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 全屏滤镜：暗角（路线甲，DrawList 径向叠层，零回读零上传）。
+    // 作用于已画好的背景+立绘，压暗四角、中心不变；clip 在舞台矩形内，不影响
+    // 对白文字（对白在其后绘制）。放在 hud_hidden_ 早退之前 -> 界面隐藏时暗角仍在。
+    // 确定性：强度/内外圈由 filter_ 注入，环/段数固定，不含随机或跨帧累积。
+    // -----------------------------------------------------------------------
+    add_vignette_overlay(dl, p_min, p_max, filter_);
 
     // 「隐藏」把对话框/姓名/文字/选项/功能栏一起藏起来，只留画面，
     // 点击任意处恢复（见 click_hud / handle_click 的前置判断）。

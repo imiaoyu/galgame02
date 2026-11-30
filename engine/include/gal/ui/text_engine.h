@@ -39,10 +39,12 @@ class TextEngine {
 public:
     // 竖排标点处理方式：
     //   None     = 照常绘制；
-    //   Rotate   = 整字形旋转 90°（句号/顿号/括号/引号/破折号，日式竖排惯例）；
+    //   Rotate   = 整字形旋转 90°（句号/顿号/括号/引号，日式竖排惯例）；
     //   Ellipsis = 省略号「…」，竖排时画成竖向 6 点列（不旋转整字形，
     //              否则会得到横向三点、朝向错误）。
-    enum class VertPunct { None = 0, Rotate = 1, Ellipsis = 2 };
+    //   Dash     = 破折号「—」，竖排时画成一条居中竖线（不旋转整字形，
+    //              因为旋转后竖线长度/居中依赖字体字形墨迹，结果不稳定）。
+    enum class VertPunct { None = 0, Rotate = 1, Ellipsis = 2, Dash = 3 };
 
     // 纯逻辑判定（不依赖字体/绘制）：该码点在竖排下应如何特殊处理。
     // 横排永远返回 None，保证横排零回归。
@@ -82,7 +84,7 @@ private:
         float x = 0.0f;             // 相对列/行基准线的偏移
         float y = 0.0f;
         float advance = 0.0f;       // 该码点测量宽度（像素）
-        VertPunct vert_punct = VertPunct::None; // 竖排标点处理：Rotate=真实字形旋转 90°
+        VertPunct vert_punct = VertPunct::None; // 竖排标点处理：Rotate=旋转/Dash=竖线/Ellipsis=点列
         std::string ruby_text;      // 非空表示该字带 Ruby
         float ruby_font_size = 0.0f;
         float ruby_center = 0.0f;   // Ruby 居中位置：竖排=y，横排=x
