@@ -1097,7 +1097,19 @@ void EditorApp::execute_pending_switch() {
 }
 
 void EditorApp::sync_asset_root() {
-    const std::string root = gal::util::asset_root_for_project(project_path_);
+    std::string root = gal::util::asset_root_for_project(project_path_);
+    // ★ 修复背景/立绘退化成占位图形：示例工程（未保存，project_path_ 空）时
+    //   asset_root_for_project 回退到相对 cwd 的 "assets/"，但 exe 常在 build-app/Debug
+    //   等深层目录，那里没有 assets/ -> 背景图/立绘全找不到，画占位剪影。修复：当推导出的
+    //   assets/ 目录确实不存在时，从 exe 目录（SDL_GetBasePath）向上逐级回溯定位真实
+    //   assets/（源码树 engine/assets/）。已保存的工程走 asset_root_for_project 正常路径，
+    //   其 assets/ 存在则不受影响；两层都找不到才保持默认（此时确实无资源，占位是正确的）。
+    if (!gal::util::file_exists_utf8(root)) {
+        if (const char* base = SDL_GetBasePath()) {
+            const std::string walkup = gal::util::find_assets_root_walkup(base);
+            if (!walkup.empty()) root = walkup;
+        }
+    }
     resources_.set_root(root);
     if (asset_browser_ != nullptr) asset_browser_->set_asset_root(root);
 }

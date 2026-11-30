@@ -61,4 +61,26 @@ inline std::string asset_root_for_project(const std::string& project_path) {
     return dir + "/assets/";
 }
 
+// 从 start_dir 向上逐级查找名为 assets 的子目录，找到返回该 assets 目录
+// （带尾分隔符），找不到返回空串。跨平台：只用 file_exists_utf8，不依赖 SDL/Win32。
+// 为什么需要：编辑器/播放器的 exe 常在 build-app/Debug 等深层目录，而示例工程
+// （未保存，project_path 为空）的 asset_root_for_project 回退到相对 cwd 的 "assets/"，
+// 那里往往没有 assets/ -> 背景图/立绘全退化成占位图形。真实图片在源码树 engine/assets/
+// 下，需从 exe 目录向上回溯定位。调用方传 SDL_GetBasePath()（exe 所在目录）作 start_dir。
+inline std::string find_assets_root_walkup(const std::string& start_dir) {
+    std::string dir = start_dir;
+    while (!dir.empty()) {
+        const std::string candidate = join_path(dir, "assets");
+        if (file_exists_utf8(candidate)) {
+            std::string result = candidate;
+            if (result.back() != '/' && result.back() != '\\') result += '/';
+            return result;
+        }
+        const std::size_t up = dir.find_last_of("/\\");
+        if (up == std::string::npos) break;
+        dir = dir.substr(0, up);
+    }
+    return std::string();
+}
+
 } // namespace gal::util

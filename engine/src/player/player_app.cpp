@@ -60,9 +60,17 @@ bool PlayerApp::initialize(const std::string& project_path) {
     resources_.register_project(project_);
     // ★ 资源根与编辑器同一套推导：按工程文件所在目录定位 assets/（asset_root_for_project）。
     //   此前播放器漏了这步，靠 root_dir_ 默认值 "assets/"（相对 cwd）——从非工程目录启动
-    //   播放器时资源全找不到，背景/立绘退化成占位图形。编辑器有 sync_asset_root()，播放器
-    //   此前没有，是不一致 bug。现共用同一推导，无论从哪个工作目录启动都能定位 assets/。
-    resources_.set_root(gal::util::asset_root_for_project(project_path));
+    //   播放器时资源全找不到，背景/立绘退化成占位图形。现与编辑器共用同一推导，并在推导出的
+    //   assets/ 不存在时（示例工程/无工程文件，回退到相对 cwd 的 assets/ 但那里没有）从 exe
+    //   目录向上回溯定位真实 assets/（源码树 engine/assets/），与编辑器 sync_asset_root 同逻辑。
+    std::string asset_root = gal::util::asset_root_for_project(project_path);
+    if (!gal::util::file_exists_utf8(asset_root)) {
+        if (const char* base = SDL_GetBasePath()) {
+            const std::string walkup = gal::util::find_assets_root_walkup(base);
+            if (!walkup.empty()) asset_root = walkup;
+        }
+    }
+    resources_.set_root(asset_root);
     stage_.set_theme(&theme_);
     // 导出包里作者调好的界面跟着工程走；没有 ui 字段时投影到内置默认布局。
     stage_.set_ui_layout(&project_.ui);
