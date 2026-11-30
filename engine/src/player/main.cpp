@@ -9,6 +9,8 @@
 //   gal_player.exe --scene main             # 跳到指定场景 id（不用从第一幕点）
 //   gal_player.exe --goto node_01           # 进游戏后跳到指定节点
 //   gal_player.exe --no-title               # 跳过标题门直接进游戏
+//   gal_player.exe --screenshot out.png     # 进游戏后渲染一帧存 PNG 即退出（无需鼠标，
+//                                           # 供沙箱/CI 视觉冒烟；配 GAL_SNOW=1 等看特效）
 
 #include "gal/ir/ir_document.h"
 #include "gal/player/player_app.h"
@@ -20,6 +22,7 @@ int main(int argc, char** argv) {
     std::string dump_path;
     std::string scene_arg;   // --scene <id>：跳到指定场景
     std::string goto_arg;    // --goto <node_id>：进游戏后跳到指定节点
+    std::string screenshot_arg; // --screenshot <path>：进游戏后渲染一帧存 PNG 即退出
     bool no_title = false;   // --no-title：跳过标题门直接进游戏
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -31,6 +34,8 @@ int main(int argc, char** argv) {
             scene_arg = argv[++i];
         } else if (arg == "--goto" && i + 1 < argc) {
             goto_arg = argv[++i];
+        } else if (arg == "--screenshot" && i + 1 < argc) {
+            screenshot_arg = argv[++i];
         } else if (arg == "--no-title") {
             no_title = true;
         } else if (!arg.empty() && arg[0] != '-') {
@@ -59,6 +64,10 @@ int main(int argc, char** argv) {
     }
     if (!scene_arg.empty() && !app.jump_to_scene(scene_arg)) return 1;
     if (!goto_arg.empty() && !app.goto_node(goto_arg)) return 1;
+    // --screenshot：进游戏后首个渲染帧落盘即退出（request_screenshot 挂 post_render_hook，
+    // capture_frame_png 在 swap 前读 framebuffer 存 PNG，run() 据此 break）。配合 GAL_SNOW=1 /
+    // GAL_RAIN=1 等环境变量，可在沙箱无鼠标时拿到含特效的真机画面。
+    if (!screenshot_arg.empty()) app.request_screenshot(screenshot_arg);
     app.run();
     app.shutdown();
     return 0;

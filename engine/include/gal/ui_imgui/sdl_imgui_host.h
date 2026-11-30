@@ -8,6 +8,7 @@
 // 因此把这段基础设施收成一个类，两端共用。
 // ---------------------------------------------------------------------------
 
+#include <functional>
 #include <string>
 
 struct SDL_Window;
@@ -43,6 +44,16 @@ public:
     void begin_frame();                      // NewFrame 三连
     void end_frame(unsigned int clear_rgba); // Render + clear + swap
 
+    // ---------------------------------------------------------------------------
+    // 帧渲染后钩子：在 ImGui 已把本帧画到 GL back buffer（RenderDrawData 完成）之后、
+    // SDL_GL_SwapWindow 交换之前触发。此刻 back buffer 上是**完整的最终画面**（含雪/雨/
+    // 滤镜/立绘），是读取 framebuffer 存截图的唯一正确时机——swap 之后 back buffer 内容
+    // 未定义。用途：播放器 --screenshot 模式在这里 glReadPixels 存 PNG 后退出，绕过
+    // 「沙箱无法注入鼠标进游戏」的限制，实现真机 GL 管线的自动化截图冒烟。
+    // 编辑器不设 hook，行为完全不变。以 void() 形式调用，hook 内部自行处理像素读取。
+    // ---------------------------------------------------------------------------
+    void set_post_render_hook(std::function<void()> hook) { post_render_hook_ = std::move(hook); }
+
 private:
     bool init_imgui(const Config& config);
     void shutdown_imgui();
@@ -54,6 +65,7 @@ private:
     bool imgui_gl3_ready_ = false;
     bool ready_ = false;
     std::string font_path_;
+    std::function<void()> post_render_hook_;   // 帧渲染完成后（swap 前）触发，可为空
 };
 
 } // namespace gal::ui_imgui

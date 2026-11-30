@@ -128,6 +128,9 @@ void SdlImguiHost::end_frame(unsigned int clear_rgba) {
                  static_cast<float>((clear_rgba >> 8) & 0xFFu) / 255.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    // 帧渲染完成、swap 之前：此刻 back buffer 是完整最终画面，是读 framebuffer 存
+    // 截图的唯一正确时机。编辑器不设 hook（为空），行为不变。
+    if (post_render_hook_) post_render_hook_();
     SDL_GL_SwapWindow(window_);
 }
 

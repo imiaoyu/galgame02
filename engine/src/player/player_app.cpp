@@ -10,10 +10,13 @@
 #include "gal/game/rain_particle.h"
 #include "gal/game/ui_kit.h"
 
+#include "min_png.h"                 // png::write_png：--screenshot 把 GL framebuffer 存 PNG
+
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_opengl.h>         // glReadPixels/glGetIntegerv：读 framebuffer 存截图
 
 #include <algorithm>
 #include <cstdlib>
@@ -931,6 +934,44 @@ void PlayerApp::persist_read_marks() {
 // 主循环
 // ---------------------------------------------------------------------------
 
+void PlayerApp::request_screenshot(const std::string& png_path) {
+    // 记下目标路径，并在 host 的 post_render_hook（帧已画到 back buffer、swap 之前）触发
+    // capture_frame_png()。hook 机制见 sdl_imgui_host.h：这是读 framebuffer 的唯一正确时机。
+    screenshot_path_ = png_path;
+    screenshot_done_ = false;
+    host_.set_post_render_hook([this] { capture_frame_png(); });
+}
+
+void PlayerApp::capture_frame_png() {
+    // 读 GL 默认 framebuffer（此刻已是本帧完整画面：背景+立绘+雪/雨+滤镜+UI）。
+    // glReadPixels 原点在左下、行序下→上，min_png::write_png 要上→下，故读完翻转行序。
+    if (screenshot_path_.empty() || screenshot_done_) return;
+
+    GLint viewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    const int w = viewport[2], h = viewport[3];
+    if (w <= 0 || h <= 0) return;
+
+    // GL_PACK_ALIGNMENT 默认 4；RGBA 每行 w*4 字节恒为 4 的倍数，无需改对齐。
+    std::vector<std::uint8_t> px(size_t(w) * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+
+    // 翻转行序：GL 第 0 行是屏幕最底 → PNG 第 0 行应是屏幕最顶。
+    std::vector<std::uint8_t> flipped(px.size());
+    const size_t row = size_t(w) * 4;
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(flipped.data() + size_t(y) * row,
+                    px.data() + size_t(h - 1 - y) * row, row);
+    }
+
+    if (png::write_png(screenshot_path_, w, h, flipped)) {
+        screenshot_done_ = true;
+        SDL_Log("[screenshot] 已保存 %s (%dx%d)", screenshot_path_.c_str(), w, h);
+    } else {
+        SDL_Log("[screenshot] 写 PNG 失败: %s", screenshot_path_.c_str());
+    }
+}
+
 void PlayerApp::run() {
     if (!host_.ready()) return;
 
@@ -964,6 +1005,10 @@ void PlayerApp::run() {
         host_.begin_frame();
         draw();
         host_.end_frame(theme_.color(gal::ui::ThemeColor::BgApp));
+
+        // --screenshot 模式：首个渲染帧已在 post_render_hook 里落盘（capture_frame_png），
+        // 立刻退出主循环——不进交互、不需要鼠标，供沙箱/CI 拿真机画面做视觉冒烟。
+        if (screenshot_done_) break;
     }
 }
 

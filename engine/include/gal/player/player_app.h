@@ -61,8 +61,15 @@ public:
     bool goto_node(const std::string& node_id);
     // 跳过标题门直接进游戏（等价于点「开始新游戏」）；已开局则无操作。
     void start_without_title();
+    // 请求自动截图：下一帧（进游戏后）渲染完成即把 GL framebuffer 存成 PNG，然后退出主循环。
+    // 用途：沙箱/CI 无法注入鼠标点「开始新游戏」时，靠命令行 --screenshot 拿到进游戏后的
+    // 真机画面（含雪/雨/滤镜），实现自动化视觉冒烟。path 为输出 PNG 路径。
+    void request_screenshot(const std::string& png_path);
 
 private:
+    // 由 SdlImguiHost 的 post_render_hook 在「帧已画到 back buffer、swap 之前」调用：
+    // 读 GL framebuffer（下→上存储，需翻转行序）→ 编码 PNG 落盘。成功后置 screenshot_done_。
+    void capture_frame_png();
     void handle_event(const SDL_Event& event, bool* running);
     void update(float dt);
     void draw();
@@ -142,6 +149,12 @@ private:
     bool hud_skip_ = false;                // 功能栏「跳过」的常开状态
     bool settings_dirty_ = false;
     bool end_card_shown_ = false;
+
+    // --screenshot 自动截图（验证/CI 冒烟用，不传时全为空/false，行为不变）：
+    // request_screenshot() 存下目标路径，run() 里首个渲染帧的 post_render_hook 触发
+    // capture_frame_png() 落盘，成功后置 screenshot_done_，run() 据此退出主循环。
+    std::string screenshot_path_;
+    bool screenshot_done_ = false;
 
     // 确定性下雪：默认关闭（不影响现有画面）。打开后每帧按 snow_time_ 画一片雪。
     // snow_time_ 是**演出确定性时钟**：只在 update() 里、且未被覆盖层/菜单/标题冻结时

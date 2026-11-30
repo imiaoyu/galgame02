@@ -239,7 +239,9 @@ if(GAL_BUILD_APP)
         ${GAL_UI_BASE_SOURCES}
         ${GAL_RUNTIME_SOURCES}
     )
-    target_include_directories(gal_player PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_include_directories(gal_player PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_SOURCE_DIR}/poc/common)  # min_png.h：--screenshot 落盘 PNG 用（header-only 零依赖）
     target_link_libraries(gal_player PRIVATE gal_core gal_imgui sdl3)
     if(WIN32)
         target_link_libraries(gal_player PRIVATE opengl32)
