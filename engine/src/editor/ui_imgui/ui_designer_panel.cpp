@@ -1387,6 +1387,24 @@ void UiDesignerPanel::draw_filter_controls(core::AppContext& context) {
         if (filter_set_) filter_set_(filter_);
     }
     ImGui::TextDisabled("滤镜为运行时设置，即时生效；不进 Ctrl+Z 历史。");
+
+    // ---- 音频（演出可调）：BGM 交叉淡出时长 ----
+    // 与滤镜同属"演出可调"主题，故一并放在滤镜模式（不是画面后处理，但都在此面板可视化调）。
+    // 拖滑杆即时写进 AudioBus（经 bgm_crossfade_set_ 回调），下一次剧情切 BGM 即用新时长。
+    // 拖到 0 = 硬切（无淡入淡出，等价旧的 play 行为）。
+    ImGui::Separator();
+    ImGui::TextDisabled("音频（预览/实机下一次切 BGM 即生效）");
+    if (ImGui::SliderFloat("BGM 交叉淡出时长(ms)##bgmxf", &bgm_crossfade_ms_,
+                           0.0f, 5000.0f, "%.0f")) {
+        if (bgm_crossfade_set_) bgm_crossfade_set_(bgm_crossfade_ms_);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled(bgm_crossfade_ms_ <= 0.0f ? "(硬切)" : "(淡入淡出)");
+    if (ImGui::Button("恢复 BGM 时长默认")) {
+        bgm_crossfade_ms_ = gal::game::kDefaultBgmCrossfadeMs;
+        if (bgm_crossfade_set_) bgm_crossfade_set_(bgm_crossfade_ms_);
+    }
+    ImGui::TextDisabled("BGM 时长为运行时设置，即时生效；不进 Ctrl+Z 历史。");
 }
 
 void UiDesignerPanel::draw_stage(core::AppContext& context) {

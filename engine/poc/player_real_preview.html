@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>真机截图 · 播放器真实窗口</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; image-rendering: auto; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>真机截图 · gal_player 真实窗口（GAL_SNOW=1）</h1>
+  <p class="sub">用 tools/screenshot.py 抓取正在运行的 gal_player.exe 主窗口（985×511）。这是播放器经真实 SDL3+ImGui+OpenGL 管线渲染出来的画面，非离线合成。</p>
+  <img src="player_title_real.png" alt="播放器真实窗口截图">
+  <p class="note">
+    诚实说明：截图时播放器停在<b>标题画面</b>（沙箱无法注入鼠标点「开始新游戏」进游戏）。
+    雪粒子/场景转场只在游戏舞台（draw_stage）绘制，<b>标题画面不调 draw_stage</b>，故此截图<b>不含雪/转场</b>——它证明的是「播放器经真实管线启动并渲染出窗口」。<br>
+    要验证雪/转场/滤镜的实际观感，需真实鼠标点进游戏，或给播放器加 --skip-title 之类验证入口（待办）。
+  </p>
+</body>
+</html>

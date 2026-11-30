@@ -112,6 +112,9 @@ struct AudioBus::Impl {
     std::vector<FadeOut> fade_outs; // 交叉淡出中正在淡出的旧流，到点后回收
     // 设备未就绪时挂起的交叉淡出请求队列，tick() 里设备可用后按序补发。
     std::deque<PendingCrossfade> pending_crossfades;
+    // BGM 交叉淡出时长（毫秒），可由编辑器界面设计面板的滑杆即时设置。
+    // 默认 kDefaultBgmCrossfadeMs；consume() 的剧情切曲用它而非固定值。
+    float bgm_crossfade_ms = kDefaultBgmCrossfadeMs;
 
     Channel* find(const std::string& name) {
         const auto it = channels.find(name);
@@ -476,6 +479,15 @@ void AudioBus::pause(const std::string& channel) {
     state->paused = true;
 }
 
+void AudioBus::set_bgm_crossfade_ms(float ms) {
+    // 负数/NaN 归一到 0（硬切）；consume() 的剧情切曲按此时长交叉淡出。
+    impl_->bgm_crossfade_ms = (std::isnan(ms) || ms < 0.0f) ? 0.0f : ms;
+}
+
+float AudioBus::bgm_crossfade_ms() const {
+    return impl_->bgm_crossfade_ms;
+}
+
 void AudioBus::set_volume(const std::string& channel, float volume01) {
     Channel& state = impl_->ensure(channel);
     state.volume = clamp01(volume01);
@@ -500,8 +512,8 @@ void AudioBus::consume(const std::vector<AudioCommand>& commands, const Resource
             // 约定：bgm 通道携带循环意图；sdl3 无 stream loop API，仅记录状态。
             const bool loop = (command.channel == "bgm");
             if (loop) {
-                // 剧情切 BGM 走交叉淡出（默认 1500ms），消除硬切。
-                play_bgm_crossfade(path, loop);
+                // 剧情切 BGM 走交叉淡出（时长由 set_bgm_crossfade_ms 设置，默认 1500ms），消除硬切。
+                play_bgm_crossfade(path, loop, impl_->bgm_crossfade_ms);
             } else {
                 // sfx / voice 等通道保持硬切，行为完全不变。
                 play(command.channel, path, loop);

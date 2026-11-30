@@ -71,8 +71,8 @@ bool is_vertical_rotated_punct(const std::string& cp) {
 }
 
 // 竖排时需要画成竖向点列的省略号。
-// 日式竖排惯例：省略号竖着堆叠成 6 个点（两个「…」即两组「‥」上下排），
-// 点小而居中于字格、间距均匀，而非横排的一行三点。
+// 日式竖排惯例：省略号竖着堆叠成「两点一组」，竖向排 2-3 组（共 4-6 点），
+// 点小而居中于字格纵向中线、组内密组间疏，而非横排的一行三点。
 // 整字形旋转会得到横向三点（朝向错误），所以这里单独识别，走 Ellipsis 专用绘制。
 bool is_vertical_ellipsis(const std::string& cp) {
     return cp == "…" || cp == "⋯"; // U+2026 省略号 / U+22EF 中点省略号
@@ -294,37 +294,51 @@ void TextEngine::draw(ImDrawList* dl, ImVec2 origin, ImVec2 max_size, ImU32 colo
         const float py = base_y + g.y;
 
         if (g.vert_punct == TextEngine::VertPunct::Ellipsis) {
-            // 竖排省略号「…」：日式惯例是把省略号竖着堆叠成 6 个点（两个「…」
-            // 即两组「‥」上下排），而非横排的一行三点。整字形旋转会得到横向三点
-            // （朝向错误），所以这里不画原字形，改用 6 个小圆点在字格内竖向排成一列。
-            // 几何要点：
-            //   - 水平居中：用列宽 line_pitch（而非字体 advance）定位列中线，
-            //     保证点列居中于字格、且不随字体度量漂移；
-            //   - 垂直居中：6 点落在字格纵向中段（上下各留 20% 边距），整体居中；
-            //   - 等距：6 点在跨度内均分，间距 = span/5；
-            //   - 随字号缩放：点半径、跨度都按 cell（=font_size）比例取值。
-            const float dot_r = cell * 0.065f;
-            const float cx = px + line_pitch * 0.5f;
-            const float top = py + cell * 0.20f;
-            const float span = cell * 0.60f;          // 6 点纵向跨度（居中于字格）
-            const float step = span / 5.0f;           // 6 点均分，等距
-            for (int d = 0; d < 6; ++d) {
-                const float dy = top + static_cast<float>(d) * step;
-                dl->AddCircleFilled(ImVec2(cx, dy), dot_r, color, 12);
+            // 竖排省略号「…」：日式竖排惯例是把省略号竖着堆叠成「两点一组」，
+            // 竖向排 2-3 组（共 4-6 点），而非横排的一行三点。整字形旋转会得到
+            // 横向三点（朝向错误），所以这里不画原字形，改用小圆点在字格内竖向排。
+            // 这正是 shaping 库 vert 特性要做的事——把「…」替换成字体里专门的
+            // 「竖排替代字形」（日式为两点一组的纵向点列）；我们没有 shaping 库，
+            // 便用可控绘制精确逼近该竖排形态。
+            // 几何要点（全部按 cell = font_size 比例给出，可静态核对，随字号缩放）：
+            //   - 横向居中：用列宽 line_pitch（而非字体 advance / 墨迹）定位列中线，
+            //     保证点列严格居中于字格纵向中线、不随字体度量漂移；
+            //   - 纵向居中：整体关于字格中心线 py + cell*0.5 上下对称；
+            //   - 两点一组：组内间距 (intra) 小于组间间距 (inter)，呈现日式「‥」节奏；
+            //   - 3 组共 6 点，与单个「…」对应；连续「……」「。。。」走下方分组，不再叠加。
+            const float dot_r    = cell * 0.065f;   // 点半径，随字号缩放
+            const float intra    = cell * 0.05f;    // 组内两点中心距
+            const float inter    = cell * 0.17f;    // 相邻组中心距（> intra，显出分组）
+            const float cx       = px + line_pitch * 0.5f;   // 列中线（用 line_pitch 定位）
+            const float cy       = py + cell * 0.5f;         // 字格纵向中心线
+            // 组 k (k=0,1,2) 的中心相对 cy 的偏移：以中间组为中心、上下各差 inter。
+            // 每组内两点相对组中心上下各 intra*0.5。
+            for (int kgrp = 0; kgrp < 3; ++kgrp) {
+                const float group_cy = cy + (static_cast<float>(kgrp) - 1.0f) * inter;
+                for (int d = 0; d < 2; ++d) {
+                    const float dy = group_cy + (static_cast<float>(d) - 0.5f) * intra;
+                    dl->AddCircleFilled(ImVec2(cx, dy), dot_r, color, 12);
+                }
             }
         } else if (g.vert_punct == TextEngine::VertPunct::Dash) {
-            // 竖排破折号「—」：日式竖排惯例是一条居中的竖线。不旋转整字形——
-            // 旋转后竖线的长度/居中取决于该字体 em dash 字形的实际墨迹宽度和基线，
-            // 很多字体里它不占满字格也不垂直居中，结果不稳定。这里直接画一条：
-            //   - 水平居中于列中线（用 line_pitch 定位，不依赖字体 advance）；
-            //   - 长度约等于字格高（覆盖整个 cell，这样连续的「――」首尾相接连成
-            //     一条线，符合日式惯例）；线端用圆帽并各内收半个线宽，视觉长度
-            //     ≈ 0.9 字格，不会显得出头；
-            //   - 线宽、长度都按 cell 比例取值，随字号缩放。
-            const float thickness = cell * 0.085f;
-            const float cx = px + line_pitch * 0.5f;
-            const float y0 = py + thickness * 0.5f;
-            const float y1 = py + cell - thickness * 0.5f;
+            // 竖排破折号「—」：日式竖排惯例是一条占满字格高、居中于纵向中线的竖线。
+            // 这同样是 shaping 库 vert 特性要做的事——把「—」替换成字体里专门的
+            // 「竖排替代字形」（一条纵向贯穿字格的竖线）。不旋转整字形：旋转后竖线的
+            // 长度/居中取决于该字体 em dash 字形的实际墨迹宽度和基线，很多字体里它
+            // 不占满字格也不垂直居中，结果不稳定。这里直接画一条，几何全部按
+            // cell（=font_size）比例给出，可静态核对：
+            //   - 横向居中：cx 用列宽 line_pitch（而非字体 advance / 墨迹）定位列中线，
+            //     严格居中于字格纵向中线、不随字体度量漂移；
+            //   - 纵向：占满整个字格高（py 到 py+cell），这样连续的「――」首尾相接
+            //     连成一条线，符合日式惯例；线端为圆帽并各内收半个线宽，
+            //     保证视觉首尾正好落在字格边界、不显得出头；
+            //   - 粗细：thickness 按 cell 比例取值，随字号缩放；
+            //   - 长度、粗细均随 cell 等比缩放。
+            const float thickness = cell * 0.085f;                 // 线宽，随字号缩放
+            const float cap_inset = thickness * 0.5f;              // 圆帽内收，防出头
+            const float cx = px + line_pitch * 0.5f;               // 列中线（用 line_pitch 定位）
+            const float y0 = py + cap_inset;                       // 顶端（圆帽中心）
+            const float y1 = py + cell - cap_inset;                // 底端（圆帽中心）
             dl->AddLine(ImVec2(cx, y0), ImVec2(cx, y1), color, thickness);
         } else if (g.vert_punct == TextEngine::VertPunct::Rotate) {
             // 竖排标点：先用真实字形正常绘制，再把刚写入的顶点绕自身中心旋转 90°（顺时针）。

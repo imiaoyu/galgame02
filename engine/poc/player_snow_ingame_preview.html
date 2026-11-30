@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>真机验证 · 游戏画面上的确定性雪粒子</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd;
+         font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #9cd; }
+  p.sub { margin: 0 0 14px; font-size: 13px; color: #888; }
+  img { max-width: 100%; border: 1px solid #444; display: block; }
+  .note { margin-top: 14px; font-size: 13px; color: #888; max-width: 900px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>真机验证 · gal_player 游戏画面上的确定性雪粒子</h1>
+  <p class="sub">GAL_AUTOSTART=1 跳过标题门直接进第一幕 + GAL_SNOW=1 开雪，用 tools/screenshot.py 抓真实 SDL 渲染窗口（1288×751）。这是播放器经真实 SDL3+ImGui+OpenGL 管线渲染出来的游戏画面，非离线合成。</p>
+  <img src="player_snow_ingame.png" alt="游戏画面上的雪粒子">
+  <p class="note">
+    画面上：天台/教学楼背景 + 对话框 + 底部 HUD 功能栏 + 右上主角名，<b>其上布满白色雪粒</b>（确定性 f(t,seed) 驱动、三层景深）。<br>
+    这填补了之前的边界——此前沙箱鼠标进不了游戏、只能离线 PNG；现在通过 GAL_AUTOSTART 验证入口拿到<b>真机游戏画面上的雪</b>硬证据。<br>
+    诚实说明：截图为 PrintWindow 抓 OpenGL 合成层，背景略显半透明叠加纹理，但雪粒清晰可辨。
+  </p>
+</body>
+</html>

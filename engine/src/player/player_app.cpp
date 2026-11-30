@@ -164,6 +164,13 @@ bool PlayerApp::initialize(const std::string& project_path) {
     // 不再直接 new_game()：先进标题画面，「开始/继续」由玩家决定。
     // 标题需要知道最近存档的时间来渲染「继续游戏」的说明。
     refresh_continue();
+    // 验证用自动开始入口：设 GAL_AUTOSTART=1 时跳过标题门、像点「开始新游戏」
+    // 那样初始化 runner 直接进入第一幕。用于沙箱/自动化截图（沙箱无法注入鼠标
+    // 点击标题按钮）。不设该环境变量时这段完全不执行，默认行为仍是先进标题画面。
+    if (const char* env = std::getenv("GAL_AUTOSTART"); env != nullptr && env[0] != '\0'
+        && std::strcmp(env, "0") != 0) {
+        new_game();
+    }
     return true;
 }
 

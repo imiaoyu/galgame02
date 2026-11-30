@@ -4,6 +4,7 @@
 #include "gal/editor/core/ui_edit_session.h"
 #include "gal/editor/panel/panel.h"
 #include "gal/ir/ir_document.h"
+#include "gal/game/audio_bus.h"
 #include "gal/game/runtime_stage.h"
 #include "gal/ui/ui_layout.h"
 
@@ -42,6 +43,13 @@ public:
     void set_filter_settings_callback(
         std::function<void(const gal::ui::ScreenFilterSettings&)> cb) {
         filter_set_ = std::move(cb);
+    }
+
+    // 注入 BGM 交叉淡出时长回调（与 set_filter_settings_callback 同一套路）：
+    // 「滤镜」模式（演出可调区）里拖"BGM 交叉淡出时长"滑杆时，经此回调把毫秒值写进 AudioBus，
+    // 下一次剧情切 BGM 即用新时长，无需重启。未注入时滑杆仍可画，只改本地面板副本。
+    void set_bgm_crossfade_ms_callback(std::function<void(float)> cb) {
+        bgm_crossfade_set_ = std::move(cb);
     }
 
     // 工程被整体替换（新建/载入示例）时由 app 层调用：丢弃未提交事务与拖拽状态。
@@ -92,6 +100,11 @@ private:
     // 「滤镜」模式下拖滑杆改 filter_，再经 filter_set_ 写进舞台 → 预览实时反映。
     std::function<void(const gal::ui::ScreenFilterSettings&)> filter_set_;
     gal::ui::ScreenFilterSettings filter_{};
+
+    // BGM 交叉淡出时长回调（由 app 注入到 AudioBus::set_bgm_crossfade_ms）+ 面板本地副本。
+    // 「滤镜」模式（演出可调区）拖滑杆改 bgm_crossfade_ms_，再经 bgm_crossfade_set_ 写进 AudioBus。
+    std::function<void(float)> bgm_crossfade_set_;
+    float bgm_crossfade_ms_ = gal::game::kDefaultBgmCrossfadeMs;
 
     int selected_ = -1; // 指向 elements 的下标；-1 表示未选中
     // 首次打开自动选中第一个元素只做一次；之后允许用空白处点击真正取消选中

@@ -618,6 +618,10 @@ void EditorApp::register_default_panels() {
     // 设计器「滤镜」模式调滑杆时，经此回调把滤镜设置写进舞台（预览实时生效）。
     ui_designer->set_filter_settings_callback(
         [this](const gal::ui::ScreenFilterSettings& s) { stage_.set_filter_settings(s); });
+    // 设计器「滤镜」模式的 BGM 交叉淡出时长滑杆：经此回调把毫秒值写进 AudioBus，
+    // 下一次剧情切 BGM 即用新时长（即时生效，无需重启）。
+    ui_designer->set_bgm_crossfade_ms_callback(
+        [this](float ms) { audio_.set_bgm_crossfade_ms(ms); });
     panels_.add(std::move(ui_designer),
                 panel::DockArea{panel::PanelId::UiDesigner, panel::DockSlot::Center, 1.0f});
 

@@ -71,6 +71,12 @@ public:
     void pause(const std::string& channel);
     void set_volume(const std::string& channel, float volume01);
 
+    // BGM 交叉淡出时长（毫秒）可设置：consume() 的剧情切曲走这个时长而非固定 1500ms。
+    // 默认 kDefaultBgmCrossfadeMs（1500ms）向后兼容；设为 <= 0 = 硬切（无淡入淡出）。
+    // 编辑器界面设计面板的滑杆经 set_bgm_crossfade_ms 即时写入，下一次切 BGM 即生效。
+    void set_bgm_crossfade_ms(float ms);
+    float bgm_crossfade_ms() const;
+
     // 处理 StoryRunner 指令队列，resource_id 经 ResourceManager 解析。
     void consume(const std::vector<AudioCommand>& commands, const ResourceManager& resources);
 
