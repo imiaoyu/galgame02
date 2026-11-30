@@ -182,10 +182,11 @@ static void render_frame(std::vector<uint8_t>& fb, const std::vector<Particle>& 
         }
     }
     // 远 → 近绘制，近景覆盖远景，制造景深
-    // 三层景深决定雪花细节层级：远景小→只画主枝（省算力、更朦胧），
-    // 中景→主枝+第一段分叉，近景大→完整分形结构（两段分叉）。层级是 layer 的
-    // 静态函数，与 t 无关，不影响确定性。
-    static const int kLayerDetail[kNumLayers] = { 0, 1, 2 };
+    // ★ 与落地版 snow_particle.h 观感统一：全部画「柔和径向渐变圆点」，不再画分形雪花。
+    //   原因：分形雪花（六瓣+枝杈）本身就是「几何形状」观感的来源之一，用户明确不要几何、
+    //   要轻盈柔和的雪花点。真机 snow_particle.h 已改为多层同心圆柔和圆点，这里离线渲染
+    //   也统一成同一观感，保证「离线 PNG == 真机观感」，不再脱节。
+    //   （evaluate 确定性数学不动，size/alpha/位置仍是 f(t,seed)。）
     for (int L = 0; L < kNumLayers; ++L) {
         for (const Particle& p : ps) {
             if (p.layer != L) continue;
@@ -193,16 +194,12 @@ static void render_frame(std::vector<uint8_t>& fb, const std::vector<Particle>& 
             float cx = s.x, cy = s.y;
             int a = int(s.alpha * 255.f + 0.5f);
             if (a <= 0) continue;
-            // 主枝长（像素）= size × shape_ax/ay 比例（近大远小 + 形状个性）
-            float size = s.size * 0.5f * (s.shape_ax + s.shape_ay);
-            if (size >= 2.0f) {
-                draw_snowflake(fb, kWidth, kHeight, cx, cy, size, s.rot, p.flake,
-                               a, kLayerDetail[L]);
-            } else if (size >= 1.2f) {
-                draw_snowflake(fb, kWidth, kHeight, cx, cy, size, s.rot, p.flake,
-                               a, 0);
-            } else if (size >= 0.7f) {
-                draw_soft_dot(fb, kWidth, kHeight, cx, cy, size, a); // 很小：柔和圆点
+            // 半径（像素）= size（设计空间像素）。柔和大圆点用圆形，不需要椭圆 ax/ay。
+            // ★ 去掉旧的 *0.5f*(ax+ay)：它把半径腰斩，配合小 size 让雪缩成针尖几乎不可见。
+            //   离线在设计分辨率 640x360 直接渲染，半径=size；真机 radius=s.size*sx 同语义。
+            float size = s.size;
+            if (size >= 0.7f) {
+                draw_soft_dot(fb, kWidth, kHeight, cx, cy, size, a); // 柔和圆点
             } else {
                 draw_soft_dot(fb, kWidth, kHeight, cx, cy, 0.8f, a); // 极小：保底可见
             }

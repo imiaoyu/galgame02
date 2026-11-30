@@ -50,8 +50,8 @@ namespace snow_model {
 
 inline constexpr int      kNumLayers    = 3;
 // 密度下调（修复「太密、遮盖背景」）：原 140/层 ×3 = 420 片/帧，密到盖住背景。
-// 降到 48/层 ×3 = 144 片，稀疏轻盈、背景清晰可见。仍是确定性 f(t,seed)，只是密度变。
-inline constexpr int      kPerLayer     = 48;
+// 降到 60/层 ×3 = 180 片，稀疏轻盈、背景清晰可见。仍是确定性 f(t,seed)，只是密度变。
+inline constexpr int      kPerLayer     = 60;
 inline constexpr int      kNumParticles = kNumLayers * kPerLayer;
 inline constexpr float    kDesignWidth  = 640.0f;   // PoC 设计空间（16:9）
 inline constexpr float    kDesignHeight = 360.0f;
@@ -244,22 +244,22 @@ inline std::vector<Particle> make_particles() {
             switch (L) {
                 case 0: // 远景：小、慢、淡
                     p.speed = u(18.0f,  35.0f);
-                    p.size  = u(0.6f,   1.1f);
-                    p.alpha = u(0.20f,  0.38f);
+                    p.size  = u(1.4f,   2.4f);
+                    p.alpha = u(0.35f,  0.55f);
                     p.drift = u(4.0f,   10.0f);
                     p.freq  = u(0.6f,   1.2f);
                     break;
                 case 1: // 中景
                     p.speed = u(40.0f,  70.0f);
-                    p.size  = u(1.1f,   1.8f);
-                    p.alpha = u(0.35f,  0.58f);
+                    p.size  = u(2.4f,   3.4f);
+                    p.alpha = u(0.50f,  0.70f);
                     p.drift = u(8.0f,   18.0f);
                     p.freq  = u(0.9f,   1.8f);
                     break;
                 default: // 近景：大、快、实
                     p.speed = u(80.0f, 130.0f);
-                    p.size  = u(1.7f,   2.6f);
-                    p.alpha = u(0.50f,  0.72f);
+                    p.size  = u(3.4f,   5.0f);
+                    p.alpha = u(0.65f,  0.85f);
                     p.drift = u(14.0f,  30.0f);
                     p.freq  = u(1.2f,   2.4f);
                     break;
