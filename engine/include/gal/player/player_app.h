@@ -130,8 +130,10 @@ private:
     bool settings_dirty_ = false;
     bool end_card_shown_ = false;
 
-    // 确定性下雪：默认关闭（不影响现有画面）。打开后每帧按 snow_time_ 画一片雪，
-    // snow_time_ 只由 dt 累加（同一起点 → 同一时刻画面一致，确定性可复现）。
+    // 确定性下雪：默认关闭（不影响现有画面）。打开后每帧按 snow_time_ 画一片雪。
+    // snow_time_ 是**演出确定性时钟**：只在 update() 里、且未被覆盖层/菜单/标题冻结时
+    // 按 dt 累加（暂停即停），并在 new_game/load_slot 时复位为 0——因此它是「本局
+    // 演出已播放时长」的确定函数，与帧率/掉帧无关，读档后从 0 重新确定性推进。
     bool snow_enabled_ = false;
     float snow_time_ = 0.0f;
 

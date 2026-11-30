@@ -88,6 +88,13 @@ public:
     bool typewriter_done() const;
     int selected_choice_index() const; // -1=未选，-2=auto 模式请求 advance，>=0=选项下标
 
+    // 本次 draw() 实际渲染的舞台矩形（屏幕像素坐标）。
+    // 这是唯一权威来源：背景/立绘/对白都按它取景，调用方（如 draw_snow）直接复用，
+    // **不要**再按 io.DisplaySize 自算 16:9 居中矩形——非 16:9 窗口 / 窗口有 chrome /
+    // 极小窗触发 kMinStageHeight clamp 时两者会得出不同矩形，导致雪与画面错位。
+    // 返回 false 表示本帧尚未算出布局（avail<=0 或还没 draw 过），调用方应跳过绘制。
+    bool stage_rect(ImVec2* stage_min, ImVec2* stage_max) const;
+
     // 真实资源接入点：默认空，注入后 draw 用给定颜色而非哈希色。
     void set_resource_tint(const std::string& resource_id, ImU32 tint);
 
@@ -200,7 +207,9 @@ private:
     double choice_hint_until_ = 0.0;        // 用过上下键后，操作提示显示到此刻（2 秒）
     std::string last_choices_appear_key_;   // 检测新选项组，重置出现动画
 
-    // draw() 缓存的窗口局部坐标布局，供 handle_click 命中测试
+    // draw() 缓存的窗口局部坐标布局，供 handle_click 命中测试。
+    // 注意：stage_min_/stage_max_ 是**窗口局部**坐标，屏幕坐标 = 局部 + GetWindowPos()，
+    // stage_rect() 负责这一步换算并对外暴露屏幕矩形。
     bool has_layout_ = false;
     ImVec2 stage_min_ = ImVec2(0.0f, 0.0f);
     ImVec2 stage_max_ = ImVec2(0.0f, 0.0f);

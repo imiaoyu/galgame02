@@ -301,17 +301,26 @@ void TextEngine::draw(ImDrawList* dl, ImVec2 origin, ImVec2 max_size, ImU32 colo
                 dl->AddCircleFilled(ImVec2(cx, dy), dot_r, color, 12);
             }
         } else if (g.vert_punct == TextEngine::VertPunct::Rotate) {
-            // 竖排标点：先用真实字形正常绘制，再把刚写入的那 4 个顶点绕自身中心
-            // 旋转 90°（顺时针）。这样「、」「。」的小圆圈会转到字格右上，「「」」
-            // 等括号也按日式竖排惯例转向，而不是画成一个小圆点近似。
-            // 只旋转位置，保持 UV 不动，即等价于把字形贴图旋转 90° 采样。
+            // 竖排标点：先用真实字形正常绘制，再把刚写入的顶点绕自身中心旋转 90°（顺时针）。
+            // 这样「、」「。」的小圆圈会转到字格右上，「「」」等括号也按日式竖排惯例转向，
+            // 而不是画成一个小圆点近似。只旋转位置，保持 UV 不动，即等价于把字形贴图旋转 90° 采样。
+            // 守卫：只有当本码点恰好产出标准 4 顶点 quad（v1 - v0 == 4）时才旋转。
+            // 若顶点数不是 4（极端 fallback / 被 CPU 裁成部分 quad / 未来 ImGui 改内部实现），
+            // 顶点布局不可靠，此时保持原样绘制、不旋转，避免用错误的中心把字形静默画歪。
             const int v0 = dl->VtxBuffer.Size;
             dl->AddText(font_, cell, ImVec2(px, py), color,
                         g.utf8.c_str(), g.utf8.c_str() + g.utf8.size());
             const int v1 = dl->VtxBuffer.Size;
-            if (v1 - v0 >= 2) {
-                const float cx = (dl->VtxBuffer[v0].pos.x + dl->VtxBuffer[v0 + 1].pos.x) * 0.5f;
-                const float cy = (dl->VtxBuffer[v0].pos.y + dl->VtxBuffer[v0 + 2].pos.y) * 0.5f;
+            if (v1 - v0 == 4) {
+                // 旋转中心取 4 个顶点位置的均值（即 quad 外接框中心），对顶点排列顺序不敏感，
+                // 不再依赖「v0/v0+1/v0+2 固定排列」的脆弱假设。
+                float sum_x = 0.0f, sum_y = 0.0f;
+                for (int v = v0; v < v1; ++v) {
+                    sum_x += dl->VtxBuffer[v].pos.x;
+                    sum_y += dl->VtxBuffer[v].pos.y;
+                }
+                const float cx = sum_x * 0.25f;
+                const float cy = sum_y * 0.25f;
                 for (int v = v0; v < v1; ++v) {
                     const ImVec2 p = dl->VtxBuffer[v].pos;
                     dl->VtxBuffer[v].pos.x = cx + (p.y - cy);

@@ -424,6 +424,18 @@ int RuntimeStage::selected_choice_index() const {
     return selected_choice_;
 }
 
+bool RuntimeStage::stage_rect(ImVec2* stage_min, ImVec2* stage_max) const {
+    // stage_min_/stage_max_ 是 draw() 缓存的窗口局部坐标；背景/立绘都是画在
+    // 「局部 + GetWindowPos()」的屏幕坐标上，这里做同一换算，把屏幕矩形交出去。
+    // 本帧没算出布局（窗口折叠 / avail<=0 / 还没 draw）时返回 false，调用方跳过。
+    if (stage_min == nullptr || stage_max == nullptr) return false;
+    if (!has_layout_) return false;
+    const ImVec2 window_pos = ImGui::GetWindowPos();
+    *stage_min = ImVec2(stage_min_.x + window_pos.x, stage_min_.y + window_pos.y);
+    *stage_max = ImVec2(stage_max_.x + window_pos.x, stage_max_.y + window_pos.y);
+    return true;
+}
+
 void RuntimeStage::move_choice_selection(int delta) {
     if (!state_ || state_->pending_choices.empty()) {
         return;

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <utility>
@@ -92,6 +93,14 @@ struct FadeOut {
     Uint32 start_ms = 0;
 };
 
+// 设备未就绪时挂起的 BGM 交叉淡出请求。用队列（而非单槽）保存：
+// 开场连切多首 BGM 时每一条都会被保留，设备就绪后按序补发，绝不静默丢曲。
+struct PendingCrossfade {
+    std::string path;
+    bool loop = true;
+    float fade_ms = kDefaultBgmCrossfadeMs;
+};
+
 } // namespace
 
 struct AudioBus::Impl {
@@ -101,11 +110,8 @@ struct AudioBus::Impl {
     std::string last_error;
     std::map<std::string, Channel> channels;
     std::vector<FadeOut> fade_outs; // 交叉淡出中正在淡出的旧流，到点后回收
-    // 设备未就绪时挂起的交叉淡出请求，tick() 里设备可用后重试。
-    bool pending_crossfade = false;
-    bool pending_loop = true;
-    float pending_fade_ms = kDefaultBgmCrossfadeMs;
-    std::string pending_path;
+    // 设备未就绪时挂起的交叉淡出请求队列，tick() 里设备可用后按序补发。
+    std::deque<PendingCrossfade> pending_crossfades;
 
     Channel* find(const std::string& name) {
         const auto it = channels.find(name);
@@ -348,8 +354,7 @@ void AudioBus::shutdown() {
         impl_->finish_fadeout(i);
     }
     impl_->fade_outs.clear();
-    impl_->pending_crossfade = false;
-    impl_->pending_path.clear();
+    impl_->pending_crossfades.clear();
 
     if (impl_->device != 0) {
         SDL_CloseAudioDevice(impl_->device);
@@ -368,12 +373,14 @@ bool AudioBus::play(const std::string& channel, const std::string& file_path, bo
 bool AudioBus::play_crossfade(const std::string& channel, const std::string& file_path,
                               bool loop, float fade_ms) {
     if (!available()) {
-        // 设备未就绪：BGM 交叉淡出请求挂起，tick() 里设备可用后重试，避免静默丢曲。
+        // 设备未就绪：BGM 交叉淡出请求入队挂起，tick() 里设备可用后按序重试。
+        // 用队列而非单槽，开场连切多首 BGM 时每一条都会被保留补发，绝不静默丢曲。
         if (fade_ms > 0.0f) {
-            impl_->pending_crossfade = true;
-            impl_->pending_loop = loop;
-            impl_->pending_fade_ms = fade_ms;
-            impl_->pending_path = file_path;
+            PendingCrossfade req;
+            req.loop = loop;
+            req.fade_ms = fade_ms;
+            req.path = file_path;
+            impl_->pending_crossfades.push_back(std::move(req));
         }
         impl_->last_error = "音频设备不可用，静默播放: " + file_path;
         return false;
@@ -516,14 +523,18 @@ void AudioBus::tick() {
         return;
     }
 
-    // 设备刚就绪时补发挂起的交叉淡出请求（init 之前下的单不会被静默丢掉）。
-    if (impl_->pending_crossfade) {
-        const std::string path = impl_->pending_path;
-        const bool loop = impl_->pending_loop;
-        const float fade_ms = impl_->pending_fade_ms;
-        impl_->pending_crossfade = false;
-        impl_->pending_path.clear();
-        play_crossfade("bgm", path, loop, fade_ms);
+    // 设备刚就绪时按序补发挂起的交叉淡出请求（init 之前下的每一单都不会被静默丢掉）。
+    // 先把队列整体搬到局部再逐条补发：若补发途中设备又判为不可用，play_crossfade 会把
+    // 请求重新压回 impl_->pending_crossfades（此刻已被 swap 清空），留待下次就绪再补发，
+    // 既不丢曲也不会因原地重入队而死循环。
+    if (!impl_->pending_crossfades.empty()) {
+        std::deque<PendingCrossfade> pending;
+        pending.swap(impl_->pending_crossfades);
+        while (!pending.empty()) {
+            PendingCrossfade req = std::move(pending.front());
+            pending.pop_front();
+            play_crossfade("bgm", req.path, req.loop, req.fade_ms);
+        }
     }
 
     const Uint32 now = SDL_GetTicks();

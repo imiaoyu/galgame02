@@ -225,6 +225,8 @@ void PlayerApp::new_game() {
     apply_settings();
     end_card_shown_ = false;
     marked_serial_ = 0;
+    // 演出确定性时钟归零：新开局从入口节点确定性重放同一片雪。
+    snow_time_ = 0.0f;
     // 清空后第一帧 update 就会写一次自动存档：进游戏立刻有档次可读。
     last_auto_node_.clear();
     hud_skip_ = false;
@@ -368,6 +370,12 @@ void PlayerApp::update(float dt) {
     // 覆盖层/菜单/标题打开时冻结演出：否则开着自动去翻存档，回来剧情已经翻了半页。
     if (title_screen_ || game_menu_open_ || save_overlay_ || backlog_overlay_
         || settings_overlay_ || record_overlay_ || gallery_overlay_) return;
+
+    // 演出确定性时钟：只在演出真正在跑（未被上面的冻结守卫拦下）时按 dt 累加。
+    // 因此 snow_time_ 是「本局演出已播放时长」的确定函数——暂停即停、跳过/自动照常
+    // 跟随、掉帧不会多走（dt 已 clamp），且与帧率/播放历史无关（消除读档漂移）。
+    // 读档/新开局把它复位为 0（见 load_slot / new_game），从该节点确定性重放。
+    snow_time_ += std::min(dt, 0.1f);
 
     stage_.update(dt);
     game::mark_stage_line(*runner_, read_marks_, &marked_serial_);
@@ -549,19 +557,12 @@ void PlayerApp::draw_stage() {
 }
 
 void PlayerApp::draw_snow() {
-    // 确定性下雪：粒子位置是 snow_time_ 的解析函数（见 snow_particle.h），
+    // 确定性下雪：粒子位置是 snow_time_（演出确定性时钟）的解析函数（见 snow_particle.h），
     // 无跨帧累积状态，同 t 可精确复现。
-    const ImGuiIO& io = ImGui::GetIO();
-    const float avail_w = io.DisplaySize.x;
-    const float avail_h = io.DisplaySize.y;
-    if (avail_w <= 1.0f || avail_h <= 1.0f) return;
-
-    // 舞台是 16:9 letterbox（与 RuntimeStage::kStageAspect 一致）：
-    // 雪只落在舞台矩形内，按舞台像素等比缩放，这样雪与背景/立绘同一取景。
-    float stage_w = std::min(avail_w, avail_h * 16.0f / 9.0f);
-    float stage_h = stage_w * 9.0f / 16.0f;
-    const ImVec2 stage_min((avail_w - stage_w) * 0.5f, (avail_h - stage_h) * 0.5f);
-    const ImVec2 stage_max(stage_min.x + stage_w, stage_min.y + stage_h);
+    // 舞台矩形直接复用 RuntimeStage 实际渲染的那一个（stage_rect），不再按 io.DisplaySize
+    // 自算 16:9 居中——否则非 16:9 窗口 / 有 chrome / 极小窗 clamp 时，雪会与背景/立绘错位。
+    ImVec2 stage_min, stage_max;
+    if (!stage_.stage_rect(&stage_min, &stage_max)) return;
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     game::SnowParticles::draw(dl, stage_min, stage_max, snow_time_);
@@ -770,6 +771,9 @@ bool PlayerApp::load_slot(int slot) {
     stage_.set_state(&runner_->state());
     end_card_shown_ = false;
     marked_serial_ = 0;
+    // 演出确定性时钟归零：读档把故事时钟跳到该节点，雪也从该节点确定性重放，
+    // 不再携带读档前随播放历史漂移的累加值（消除"读档不复现"）。
+    snow_time_ = 0.0f;
     // 读档落到某节点后，自动存档应重新对齐到该节点，否则下一帧会立刻覆盖自动档。
     last_auto_node_ = runner_->node_id();
     notify("已读档自槽位 " + std::to_string(slot));
@@ -843,8 +847,8 @@ void PlayerApp::run() {
 
         audio_.tick();
         update(std::min(dt, 0.1f));
-        // 演出时钟推进：雪粒子位置由 snow_time_ 解析算出（确定性，同 t 可复现）。
-        snow_time_ += std::min(dt, 0.1f);
+        // 演出确定性时钟不再在这里逐帧累加：snow_time_ 已移入 update()，跟在冻结守卫
+        // 之后，只在演出真正运行时推进（暂停/菜单/标题即停），见 update()。
 
         host_.begin_frame();
         draw();
