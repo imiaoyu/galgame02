@@ -934,10 +934,13 @@ void PlayerApp::persist_read_marks() {
 // 主循环
 // ---------------------------------------------------------------------------
 
-void PlayerApp::request_screenshot(const std::string& png_path) {
+void PlayerApp::request_screenshot(const std::string& png_path, float warmup_sec) {
     // 记下目标路径，并在 host 的 post_render_hook（帧已画到 back buffer、swap 之前）触发
     // capture_frame_png()。hook 机制见 sdl_imgui_host.h：这是读 framebuffer 的唯一正确时机。
+    // warmup_sec：演出时钟 snow_time_ 推进到该值后才真正落盘（默认 0=首个渲染帧）。
+    // 设 >0 可抓「雪/雨铺开后」的画面——首帧大部分粒子尚未出生（start_delay 0~2s），雪很少。
     screenshot_path_ = png_path;
+    screenshot_warmup_ = warmup_sec;
     screenshot_done_ = false;
     host_.set_post_render_hook([this] { capture_frame_png(); });
 }
@@ -946,6 +949,10 @@ void PlayerApp::capture_frame_png() {
     // 读 GL 默认 framebuffer（此刻已是本帧完整画面：背景+立绘+雪/雨+滤镜+UI）。
     // glReadPixels 原点在左下、行序下→上，min_png::write_png 要上→下，故读完翻转行序。
     if (screenshot_path_.empty() || screenshot_done_) return;
+    // 预热门控：hook 每帧都触发，但演出时钟还没推进到 warmup 目标时不落盘——
+    // 让雪/雨有时间铺满屏幕（start_delay 错开出生），再抓「全面铺开」的观感帧。
+    // snow_time_ 只在演出真正运行时推进（见 update()），故这里是演出时间的确定门槛。
+    if (snow_time_ < screenshot_warmup_) return;
 
     GLint viewport[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_VIEWPORT, viewport);

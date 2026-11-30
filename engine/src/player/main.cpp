@@ -11,6 +11,9 @@
 //   gal_player.exe --no-title               # 跳过标题门直接进游戏
 //   gal_player.exe --screenshot out.png     # 进游戏后渲染一帧存 PNG 即退出（无需鼠标，
 //                                           # 供沙箱/CI 视觉冒烟；配 GAL_SNOW=1 等看特效）
+//   gal_player.exe --screenshot out.png --screenshot-warmup 1.5
+//                                           # 演出时钟推进到 1.5s（雪/雨铺开后）再抓，
+//                                           # 首帧大部分粒子尚未出生，雪很少看不出观感
 
 #include "gal/ir/ir_document.h"
 #include "gal/player/player_app.h"
@@ -23,6 +26,7 @@ int main(int argc, char** argv) {
     std::string scene_arg;   // --scene <id>：跳到指定场景
     std::string goto_arg;    // --goto <node_id>：进游戏后跳到指定节点
     std::string screenshot_arg; // --screenshot <path>：进游戏后渲染一帧存 PNG 即退出
+    float screenshot_warmup = 0.0f; // --screenshot-warmup <sec>：演出时钟推进到该值后再抓
     bool no_title = false;   // --no-title：跳过标题门直接进游戏
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -36,6 +40,8 @@ int main(int argc, char** argv) {
             goto_arg = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot_arg = argv[++i];
+        } else if (arg == "--screenshot-warmup" && i + 1 < argc) {
+            screenshot_warmup = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--no-title") {
             no_title = true;
         } else if (!arg.empty() && arg[0] != '-') {
@@ -66,8 +72,9 @@ int main(int argc, char** argv) {
     if (!goto_arg.empty() && !app.goto_node(goto_arg)) return 1;
     // --screenshot：进游戏后首个渲染帧落盘即退出（request_screenshot 挂 post_render_hook，
     // capture_frame_png 在 swap 前读 framebuffer 存 PNG，run() 据此 break）。配合 GAL_SNOW=1 /
-    // GAL_RAIN=1 等环境变量，可在沙箱无鼠标时拿到含特效的真机画面。
-    if (!screenshot_arg.empty()) app.request_screenshot(screenshot_arg);
+    // GAL_RAIN=1 等环境变量，可在沙箱无鼠标时拿到含特效的真机画面。--screenshot-warmup 让
+    // 演出时钟先推进到指定秒数再抓（雪/雨铺开后），否则首帧大部分粒子尚未出生、雪很少。
+    if (!screenshot_arg.empty()) app.request_screenshot(screenshot_arg, screenshot_warmup);
     app.run();
     app.shutdown();
     return 0;

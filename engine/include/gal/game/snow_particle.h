@@ -92,16 +92,17 @@ private:
     //
     // 每片雪画 kSoftLayers 层 AddCircleFilled：从最外层（半径最大、alpha 最低）到
     // 最内层（半径最小、alpha 最高），叠加出中心实、边缘柔和透明的径向渐变，
-    // 观感接近之前的柔和水滴纹理（gaussian falloff）。全程只有顶点图元，
+    // 观感接近柔和水滴/失焦光斑（gaussian falloff）。全程只有顶点图元，
     // **不依赖任何纹理 ID** → 不可能采到 font atlas/乱数据 → 不会出现几何碎片。
     //
-    // 层数 kSoftLayers=4：外→内 半径比例 1.0/0.72/0.46/0.22，
-    // 每层基 alpha 按 0.22/0.30/0.42/0.60 递增（与整体 alpha 相乘）。
-    // 因 AddCircleFilled 是不透明叠加（后画盖前画），由外向内画得到平滑渐变。
+    // 层数 kSoftLayers=6（比早期 4 层更平滑）：外→内 半径比例递减，
+    // 每层基 alpha 按高斯曲线递增（最外层仅 0.06，边缘几乎无台阶 → 消除早期 4 层
+    // 最低外层 0.22 造成的「环状光晕」硬边界）。因 AddCircleFilled 是不透明叠加
+    // （后画盖前画），由外向内画得到平滑渐变。中心合成 alpha ≈ 0.80，边缘趋 0。
     // -----------------------------------------------------------------------
-    static constexpr int kSoftLayers = 4;
-    static constexpr float kSoftRadius[kSoftLayers] = {1.00f, 0.72f, 0.46f, 0.22f};
-    static constexpr float kSoftAlpha[kSoftLayers]  = {0.22f, 0.30f, 0.42f, 0.60f};
+    static constexpr int   kSoftLayers = 6;
+    static constexpr float kSoftRadius[kSoftLayers] = {1.00f, 0.85f, 0.68f, 0.50f, 0.32f, 0.16f};
+    static constexpr float kSoftAlpha[kSoftLayers]  = {0.06f, 0.10f, 0.16f, 0.24f, 0.34f, 0.45f};
 
     // 把一片雪画成「柔和径向渐变圆点」（多层同心圆，由外向内）。
     //   cx,cy : 雪花中心（屏幕像素）   r : 外层半径（屏幕像素）
