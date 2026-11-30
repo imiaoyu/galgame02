@@ -23,18 +23,25 @@
 // stage_min/stage_max 必须是 RuntimeStage 实际渲染的舞台矩形（屏幕像素坐标），
 // 由 RuntimeStage::stage_rect() 提供，**不要**在调用方按 DisplaySize 另算一遍。
 //
-// GL 依赖：纹理生成走 glGenTextures/glTexImage2D（与 texture_manager.cpp 同一套
-// SDL_opengl.h 原型）。draw() 在 player/editor 的主线程 ImGui 帧内被调用，此刻
-// GL context 已 current（sdl_imgui_host 在主线程 CreateContext + RenderDrawData），
-// 故首次 draw 时惰性生成一次即可。纹理生成失败（取不到 context / id==0）时，
-// 自动退回旧的 AddCircleFilled 柔和圆点，保证任何环境下都不崩、仍可复现。
+// ★ 纯图元柔和雪 sprite（本轮，修复「几何碎片」bug）：此前每片雪用一张程序生成的
+//   GL 纹理 + AddImage 贴图。但真机截图显示雪花变成了「方块 / 三角 / 各种字的几何碎片」
+//   —— 根因是 GL 纹理路径不可靠：若 build_soft_dot_texture() 在 GL context 状态不对时
+//   返回一个**无效/垃圾纹理名**（非 0，故不会触发退回圆点），AddImage 就拿坏纹理采样，
+//   采到 font atlas / 乱数据 → 渲染成几何碎片。另外极小雪 radius<1 退化成 AddRectFilled
+//   方块，也贡献了几何观感。
+//   现改为**纯 ImDrawList 图元**：每片雪画若干层同心圆（半径/alpha 从外到内递增），
+//   叠加出径向渐变的柔和圆点观感。全程只用顶点图元（AddCircleFilled），**零纹理依赖**，
+//   不可能采到 font atlas/乱数据 → 彻底消除几何碎片。确定性数学（evaluate）一行未改，
+//   每片雪的位置/大小/alpha 仍是 f(t,seed) 解析式，同 t → 同画面，可复现。
+//   代价：每片雪 4 个图元（vs 纹理 1 quad），420 片 ≈ 1680 图元/帧，仍很轻。
+//
+// GL 依赖：已移除。不再 include SDL_opengl、不再生成 GL 纹理。draw() 纯 ImDrawList
+// 图元，任何环境下观感一致（不再有 GL 纹理生成失败退回的问题），仍确定性可复现。
 // ---------------------------------------------------------------------------
 
 #include "gal/game/snow_model.h"
 
 #include "imgui.h"
-
-#include <SDL3/SDL_opengl.h> // gl* 原型（仅声明，不引 SDL 其它功能）
 
 #include <cmath>
 #include <cstdint>
@@ -81,67 +88,33 @@ public:
 
 private:
     // -----------------------------------------------------------------------
-    // 柔和水滴纹理（径向渐变）：程序生成一次、缓存复用。
+    // 柔和圆点（纯图元，径向渐变）：不再用 GL 纹理，改用多层同心圆叠加。
     //
-    // 64x64 RGBA：RGB 恒为白，alpha 从中心 255 平滑衰减到边缘 0（gaussian-like）。
-    // 用平滑下降曲线而非硬边，配合 AddImage 的 col alpha 相乘，得到边缘柔和、
-    // 中心实的「模糊圆点 / bokeh」观感。纹理是**固定的一张图**（不随 t/seed 变），
-    // 因此不影响确定性——每片雪的个体差异只来自 evaluate 给的位置/大小/alpha。
+    // 每片雪画 kSoftLayers 层 AddCircleFilled：从最外层（半径最大、alpha 最低）到
+    // 最内层（半径最小、alpha 最高），叠加出中心实、边缘柔和透明的径向渐变，
+    // 观感接近之前的柔和水滴纹理（gaussian falloff）。全程只有顶点图元，
+    // **不依赖任何纹理 ID** → 不可能采到 font atlas/乱数据 → 不会出现几何碎片。
+    //
+    // 层数 kSoftLayers=4：外→内 半径比例 1.0/0.72/0.46/0.22，
+    // 每层基 alpha 按 0.22/0.30/0.42/0.60 递增（与整体 alpha 相乘）。
+    // 因 AddCircleFilled 是不透明叠加（后画盖前画），由外向内画得到平滑渐变。
     // -----------------------------------------------------------------------
-    static constexpr int kTexSize = 64;
+    static constexpr int kSoftLayers = 4;
+    static constexpr float kSoftRadius[kSoftLayers] = {1.00f, 0.72f, 0.46f, 0.22f};
+    static constexpr float kSoftAlpha[kSoftLayers]  = {0.22f, 0.30f, 0.42f, 0.60f};
 
-    static unsigned int build_soft_dot_texture() {
-        // 生成径向渐变像素数据：中心 alpha 高、边缘 0，平滑 falloff。
-        std::vector<std::uint8_t> px(size_t(kTexSize) * kTexSize * 4);
-        const float half = float(kTexSize) * 0.5f;
-        for (int y = 0; y < kTexSize; ++y) {
-            for (int x = 0; x < kTexSize; ++x) {
-                // 归一化到中心的距离 0..1（像素中心对齐）
-                const float dx = (float(x) + 0.5f - half) / half;
-                const float dy = (float(y) + 0.5f - half) / half;
-                float d = std::sqrt(dx * dx + dy * dy);
-                if (d > 1.0f) d = 1.0f;
-                // gaussian-like falloff：中心实、边缘柔和透明（柔和水滴/失焦光斑）
-                const float a = std::exp(-4.5f * d * d);
-                std::uint8_t* o = &px[(size_t(y) * kTexSize + x) * 4];
-                o[0] = 255; o[1] = 255; o[2] = 255;
-                o[3] = std::uint8_t(a * 255.0f + 0.5f);
-            }
+    // 把一片雪画成「柔和径向渐变圆点」（多层同心圆，由外向内）。
+    //   cx,cy : 雪花中心（屏幕像素）   r : 外层半径（屏幕像素）
+    //   alpha : 整体不透明度 0..255（各层再乘自身的渐变权重）
+    static void draw_soft_dot(ImDrawList* dl, float cx, float cy, float r, int alpha) {
+        for (int i = 0; i < kSoftLayers; ++i) {
+            const float rr = r * kSoftRadius[i];
+            if (rr < 0.5f) break; // 层太小就不画，避免亚像素噪音
+            const int a = int(float(alpha) * kSoftAlpha[i] + 0.5f);
+            if (a <= 0) continue;
+            dl->AddCircleFilled(ImVec2(cx, cy), rr,
+                                IM_COL32(255, 255, 255, a), 24);
         }
-        unsigned int tex = 0;
-        glGenTextures(1, &tex);
-        if (tex == 0) return 0; // 取不到 GL 纹理名（无 context 等）→ 调用方退回圆点
-        glBindTexture(GL_TEXTURE_2D, tex);
-        // 纹理对称（径向渐变），无需上下翻转；上传 RGBA 数据
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kTexSize, kTexSize, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0); // 恢复状态，避免干扰其他 GL 使用者
-        return tex;
-    }
-
-    // 首次 draw 时惰性生成一次、之后复用（进程内只此一张）。
-    // 返回 0 表示纹理不可用 → draw 退回 AddCircleFilled 柔和圆点。
-    static unsigned int soft_dot_texture() {
-        static const unsigned int kTex = build_soft_dot_texture();
-        return kTex;
-    }
-
-    // 把一片雪画成「柔和径向渐变纹理 sprite」（1 个 quad，AddImage）。
-    //   cx,cy : 雪花中心（屏幕像素）   r : 半径（屏幕像素）
-    //   alpha : 不透明度 0..255（与纹理自身 alpha 渐变相乘 → 最终柔和度）
-    static void draw_soft_sprite(ImDrawList* dl, unsigned int tex,
-                                 float cx, float cy, float r, int alpha) {
-        // 纹理铺满 [cx-r, cx+r] × [cy-r, cy+r] 的正方形 quad；UV 全图 0..1。
-        const ImVec2 tmin(cx - r, cy - r);
-        const ImVec2 tmax(cx + r, cy + r);
-        dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)),
-                     tmin, tmax,
-                     ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
-                     IM_COL32(255, 255, 255, alpha));
     }
 
 public:
@@ -160,9 +133,7 @@ public:
         const float sx = stage_w / kDesignWidth;
         const float sy = stage_h / kDesignHeight;
 
-        // 柔和水滴纹理：首次调用惰性生成一次，之后整个进程复用同一张。
-        const unsigned int tex = soft_dot_texture();
-
+        // 柔和圆点用纯图元（多层同心圆），无纹理依赖，任何环境观感一致。
         each_particle(time_sec, [&](const ScreenPos& s) {
             const float px = stage_min.x + s.x * sx;
             const float py = stage_min.y + s.y * sy;
@@ -170,21 +141,14 @@ public:
             const int alpha = int(s.alpha * 255.0f + 0.5f);
             if (alpha <= 0) return;
 
-            if (radius >= 1.0f) {
-                if (tex != 0) {
-                    // 柔和径向渐变 sprite：1 quad / 片（纹理 alpha × col alpha）
-                    draw_soft_sprite(draw_list, tex, px, py, radius, alpha);
-                } else {
-                    // 纹理不可用（无 GL context）→ 退回柔和圆点，观感接近、仍可复现
-                    draw_list->AddCircleFilled(ImVec2(px, py), radius,
-                                               IM_COL32(255, 255, 255, alpha), 16);
-                }
+            // 一律画柔和径向渐变圆点（多层同心圆叠加）。极小雪 draw_soft_dot 内部
+            // 会因各层 rr<0.5 提前 break，最内层退化成 ~1px 实心圆点——不再是方块。
+            if (radius >= 0.5f) {
+                draw_soft_dot(draw_list, px, py, radius, alpha);
             } else {
-                // 极小粒子退化为 1~2px 方块，避免半径 <1 被裁成不可见
-                const float half = radius >= 0.5f ? 1.0f : 0.5f;
-                draw_list->AddRectFilled(ImVec2(px - half, py - half),
-                                         ImVec2(px + half, py + half),
-                                         IM_COL32(255, 255, 255, alpha));
+                // 亚像素雪：画 1px 微圆点，保持可见又不突兀
+                draw_list->AddCircleFilled(ImVec2(px, py), 0.75f,
+                                           IM_COL32(255, 255, 255, alpha), 8);
             }
         });
     }
