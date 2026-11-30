@@ -615,6 +615,9 @@ void EditorApp::register_default_panels() {
         if (info == nullptr || !info->valid()) return {};
         return game::StageTexture{info->gl_texture, info->width, info->height};
     });
+    // 设计器「滤镜」模式调滑杆时，经此回调把滤镜设置写进舞台（预览实时生效）。
+    ui_designer->set_filter_settings_callback(
+        [this](const gal::ui::ScreenFilterSettings& s) { stage_.set_filter_settings(s); });
     panels_.add(std::move(ui_designer),
                 panel::DockArea{panel::PanelId::UiDesigner, panel::DockSlot::Center, 1.0f});
 

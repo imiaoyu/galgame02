@@ -931,27 +931,32 @@ void UiDesignerPanel::draw(core::AppContext& context) {
             }
             ImGui::Separator();
         }
-        // 左栏顶部切换：元素（几何/样式）与屏幕（窗口条目数据）。
+        // 左栏顶部切换：元素（几何/样式）、屏幕（窗口条目数据）与滤镜（全屏后处理）。
         {
             int mode_click = static_cast<int>(mode_);
             // 分别取 bool：不能用 || 短路，否则第一个按下时第二个 RadioButton 这一帧根本没画。
             const bool elements_clicked = ImGui::RadioButton("元素", &mode_click, 0);
             const bool screens_clicked = ImGui::RadioButton("屏幕", &mode_click, 1);
-            if (elements_clicked || screens_clicked) {
+            const bool filter_clicked = ImGui::RadioButton("滤镜", &mode_click, 2);
+            if (elements_clicked || screens_clicked || filter_clicked) {
                 // 切模式前收尾未提交事务：否则屏幕改动会并进元素拖动那一条历史。
                 if (edit_.active()) commit_edit(context);
                 // 屏幕模式不再继续拖元素：拖动状态一并收干净，防止下一帧接着移动。
                 drag_ = -1;
                 drag_resize_ = false;
                 drag_locked_ = false;
-                mode_ = mode_click == 0 ? EditMode::Elements : EditMode::Screens;
+                mode_ = mode_click == 0 ? EditMode::Elements
+                                        : mode_click == 1 ? EditMode::Screens
+                                                          : EditMode::Filter;
             }
             ImGui::Separator();
         }
         if (mode_ == EditMode::Elements)
             draw_element_list(context);
-        else
+        else if (mode_ == EditMode::Screens)
             draw_screen_list(context);
+        else
+            draw_filter_controls(context);
 
         ImGui::TableNextColumn();
         draw_stage(context);
@@ -1319,6 +1324,69 @@ void UiDesignerPanel::draw_screen_properties(core::AppContext& context) {
     ImGui::Separator();
     draw_validation();
     ImGui::EndChild();
+}
+
+// 「滤镜」模式：全屏后处理（暗角/色偏/背景模糊/景深）可视化调。
+// 改动写进面板本地 filter_，再经 filter_set_ 回调写进舞台 → 预览实时反映。
+// 滤镜是运行时设置（非工程数据 ui），故不走 UiEditSession/CommandBus 撤销，即调即生效。
+void UiDesignerPanel::draw_filter_controls(core::AppContext& context) {
+    (void)context;
+    ImGui::TextDisabled("全屏后处理滤镜（预览实时生效）");
+    ImGui::Separator();
+
+    bool changed = false;
+    gal::ui::ScreenFilterSettings f = filter_;
+
+    // ---- 暗角 vignette ----
+    if (ImGui::Checkbox("暗角 vignette", &f.vignette_enabled)) changed = true;
+    if (f.vignette_enabled) {
+        if (ImGui::SliderFloat("暗角强度##vig", &f.vignette_strength, 0.0f, 1.0f, "%.2f"))
+            changed = true;
+    }
+
+    // ---- 色偏 color grade ----
+    if (ImGui::Checkbox("色偏 color grade", &f.grade_enabled)) changed = true;
+    if (f.grade_enabled) {
+        if (ImGui::Button("暖色")) {
+            f.grade_r = 1.18f; f.grade_g = 1.02f; f.grade_b = 0.80f; changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("冷色")) {
+            f.grade_r = 0.85f; f.grade_g = 0.95f; f.grade_b = 1.15f; changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("原色")) {
+            f.grade_r = 1.0f; f.grade_g = 1.0f; f.grade_b = 1.0f; changed = true;
+        }
+        if (ImGui::SliderFloat("R##grade", &f.grade_r, 0.5f, 1.5f, "%.2f")) changed = true;
+        if (ImGui::SliderFloat("G##grade", &f.grade_g, 0.5f, 1.5f, "%.2f")) changed = true;
+        if (ImGui::SliderFloat("B##grade", &f.grade_b, 0.5f, 1.5f, "%.2f")) changed = true;
+    }
+
+    // ---- 背景模糊 blur ----
+    if (ImGui::Checkbox("背景模糊 blur", &f.blur_enabled)) changed = true;
+    if (f.blur_enabled) {
+        if (ImGui::SliderInt("半径##blur", &f.blur_radius, 1, 12)) changed = true;
+        if (ImGui::SliderFloat("Sigma##blur", &f.blur_sigma, 0.5f, 8.0f, "%.2f"))
+            changed = true;
+    }
+
+    // ---- 景深 DOF ----
+    if (ImGui::Checkbox("景深 DOF", &f.dof_enabled)) changed = true;
+    if (f.dof_enabled) {
+        if (ImGui::SliderFloat("焦点位置##dof", &f.dof_focus, 0.0f, 1.0f, "%.2f"))
+            changed = true;
+    }
+
+    if (changed) {
+        filter_ = f;
+        if (filter_set_) filter_set_(filter_);
+    }
+    if (ImGui::Button("恢复滤镜默认")) {
+        filter_ = gal::ui::ScreenFilterSettings{};
+        if (filter_set_) filter_set_(filter_);
+    }
+    ImGui::TextDisabled("滤镜为运行时设置，即时生效；不进 Ctrl+Z 历史。");
 }
 
 void UiDesignerPanel::draw_stage(core::AppContext& context) {

@@ -36,13 +36,21 @@ public:
     // 保证"预览切法/贴图 == 实机"。未注入时预览只画纯色底板 + 切片示意线。
     void set_texture_lookup(game::TextureLookup lookup) { texture_lookup_ = std::move(lookup); }
 
+    // 注入滤镜设置回调（与 RuntimeStage 同一份舞台）：「滤镜」模式下拖滑杆/切开关时，
+    // 经此回调把 ScreenFilterSettings 写进舞台，预览立刻反映滤镜效果。
+    // 未注入时滤镜控件仍可画，但只改本地面板副本、不影响实际预览/实机。
+    void set_filter_settings_callback(
+        std::function<void(const gal::ui::ScreenFilterSettings&)> cb) {
+        filter_set_ = std::move(cb);
+    }
+
     // 工程被整体替换（新建/载入示例）时由 app 层调用：丢弃未提交事务与拖拽状态。
     // 否则旧工程的快照会和新工程的布局比 diff，撤销时把旧界面写进新工程（审查 2.1）。
     void cancel_pending_edit();
 
 private:
     // 左栏两种编辑入口：元素几何/样式 与 屏幕条目数据。
-    enum class EditMode { Elements, Screens };
+    enum class EditMode { Elements, Screens, Filter };
 
     // 左栏：元素列表 + 恢复全部默认（元素模式）
     void draw_element_list(core::AppContext& context);
@@ -54,6 +62,8 @@ private:
     void draw_properties(core::AppContext& context);
     // 右栏：选中屏幕的属性表单（屏幕模式）
     void draw_screen_properties(core::AppContext& context);
+    // 左栏：滤镜控件（滤镜模式）——暗角/色偏/模糊/景深 可视化调
+    void draw_filter_controls(core::AppContext& context);
     // 两种模式共用：底部校验问题列表。validate() 本身在 ui_layout 里，这里只负责显示。
     void draw_validation();
 
@@ -77,6 +87,11 @@ private:
 
     // 九宫格贴图预览用的纹理查询（与运行时同一份回调管线，见 set_texture_lookup）。
     game::TextureLookup texture_lookup_;
+
+    // 滤镜设置回调（由 app 注入到舞台的 set_filter_settings）+ 面板本地副本。
+    // 「滤镜」模式下拖滑杆改 filter_，再经 filter_set_ 写进舞台 → 预览实时反映。
+    std::function<void(const gal::ui::ScreenFilterSettings&)> filter_set_;
+    gal::ui::ScreenFilterSettings filter_{};
 
     int selected_ = -1; // 指向 elements 的下标；-1 表示未选中
     // 首次打开自动选中第一个元素只做一次；之后允许用空白处点击真正取消选中
