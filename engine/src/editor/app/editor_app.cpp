@@ -1848,6 +1848,11 @@ bool EditorApp::initialize(const std::string& title) {
     if (node_graph_ != nullptr) {
         if (const char* av = std::getenv("GAL_EDITOR_ACTION_VIEW"); av != nullptr && av[0] != '\0') {
             node_graph_->enter_action_view(av);
+            // 可选：GAL_EDITOR_ACTION_EXPAND=<index> 启动即展开该 Action，弹出内联编辑浮窗，
+            // 免手点盒子（沙箱无鼠标也能测）。越界时面板内部会忽略。
+            if (const char* ae = std::getenv("GAL_EDITOR_ACTION_EXPAND"); ae != nullptr && ae[0] != '\0') {
+                node_graph_->set_action_view_expanded(std::atoi(ae) - 1);  // 1-based -> 0-based
+            }
         }
     }
     load_read_marks();

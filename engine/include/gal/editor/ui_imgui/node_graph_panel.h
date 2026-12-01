@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -51,6 +52,8 @@ public:
     // action_view_node_id_ 为空串表示正常节点图；非空表示正在看该节点的 Action 视图。
     void enter_action_view(const std::string& node_id);
     void exit_action_view();
+    // 截图冒烟用：直接展开某条 Action（沙箱无鼠标点不了盒子），验证内联编辑浮窗渲染。
+    void set_action_view_expanded(int index) { action_view_expanded_ = index; }
     void draw_action_view(core::AppContext& context, gal::ir::Scene* scene);
 
     // 菜单 / 快捷键新增节点：放在当前视图中心，避免落在看不见的坐标上。
@@ -73,6 +76,10 @@ private:
     // 纯编辑器视图状态，不进 IR；空串表示正常节点图。展开详情的下标单独记。
     std::string action_view_node_id_;
     int action_view_expanded_ = -1;   // Action 视图里展开详情的卡片下标，-1 = 全部收起
+    // 内联编辑的待提交缓存：InputText 直接写 IR，失焦时按「激活时记下的旧值」派发命令，
+    // 保证撤销能回到编辑前的值（与剧情编辑面板同一套路）。键用 node.id/index/field 组合。
+    std::map<std::string, std::string> action_edit_text_;
+    std::map<std::string, double> action_edit_num_;
     // Action 视图画布的平移/缩放（横向流程布局，交互与节点图一致：滚轮缩放、拖拽平移）。
     // 复用 pan_x_/pan_y_/zoom_（进视图时重置），下面只存拖拽锚点。
     bool action_panning_ = false;         // 正在拖拽平移 Action 视图画布

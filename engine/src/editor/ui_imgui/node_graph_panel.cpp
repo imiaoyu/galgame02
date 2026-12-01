@@ -9,6 +9,7 @@
 #include "gal/util/color_util.h"
 
 #include "imgui.h"
+#include "imgui_stdlib.h"   // ImGui::InputText 的 std::string 重载（Action 视图内联编辑用）
 
 #include <algorithm>
 #include <cmath>
@@ -235,7 +236,8 @@ void NodeGraphPanel::exit_action_view() {
 }
 
 void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene* scene) {
-    const gal::ir::Node* node = scene->find_node(action_view_node_id_);
+    // 可变节点：内联编辑的 InputText 直接写 IR 字段，失焦时按旧值派发命令（可撤销）。
+    gal::ir::Node* node = scene->find_node(action_view_node_id_);
     if (node == nullptr) { exit_action_view(); return; }
     const gal::ui::Theme& theme = context.theme;
     ImGuiIO& io = ImGui::GetIO();
@@ -547,6 +549,160 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
                 break;
             default: break;
         }
+    }
+
+    // ---- 内联编辑浮窗：展开某个 Action 时，在它旁边弹出编辑窗口 ----
+    // 用普通 ImGui 窗口承载 InputText / InputDouble，走命令提交（可撤销），与右侧「剧情编辑」
+    // 同一套机制；避开在缩放/平移画布里硬塞控件导致的点击与缩放冲突。点盒子即弹出，再点收起。
+    if (action_view_expanded_ >= 0 &&
+        action_view_expanded_ < static_cast<int>(node->actions.size())) {
+        const std::size_t ei = static_cast<std::size_t>(action_view_expanded_);
+        gal::ir::Action& ea = node->actions[ei];
+        const gal::ir::ActionMetaEntry& emeta = gal::ir::action_meta(ea.type);
+        const ActRect eb = act_box(ei);
+
+        // 浮窗锚定在盒子右侧（超出画布右缘则改到左侧），跟随 pan/zoom 每帧重算。
+        ImVec2 anchor(eb.mx.x + 12.0f * zoom_, eb.mn.y);
+        if (anchor.x + 300.0f > canvas_max.x) anchor.x = eb.mn.x - 312.0f * zoom_;
+        anchor.y = std::clamp(anchor.y, canvas_min.y, std::max(canvas_min.y, canvas_max.y - 200.0f));
+        ImGui::SetNextWindowPos(anchor, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(300.0f, 0.0f), ImGuiCond_Always);
+        const char* etitle = node->title.empty() ? node->id.c_str() : node->title.c_str();
+        char wtitle[128];
+        std::snprintf(wtitle, sizeof(wtitle), "编辑 %zu. %s##action_edit", ei + 1, emeta.label_zh);
+        ImGui::SetNextWindowBgAlpha(0.97f);
+        if (ImGui::Begin(wtitle, nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
+                                           ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextDisabled("节点 %s · Action #%zu", etitle, ei + 1);
+            ImGui::Separator();
+
+            // 提交辅助：InputText 直接写 IR，失焦时按「激活时记下的旧值」派发命令，保证可撤销。
+            const auto edit_text = [&](const char* label, core::ActionField field,
+                                       std::string* value) {
+                const std::string key = node->id + "/" + std::to_string(ei) + "/" + label;
+                ImGui::PushID(key.c_str());
+                ImGui::TextUnformatted(label);
+                const std::string before = *value;
+                ImGui::InputText("##v", value);
+                if (ImGui::IsItemActivated()) action_edit_text_[key] = before;
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    const auto it = action_edit_text_.find(key);
+                    if (it != action_edit_text_.end()) {
+                        const std::string after = *value;
+                        if (after != it->second) {
+                            *value = it->second;  // 先回滚，命令才能捕获正确旧值
+                            context.commands.dispatch(
+                                std::make_unique<core::SetActionFieldCommand>(
+                                    scene, node->id, ei, field, after));
+                        }
+                        action_edit_text_.erase(it);
+                    }
+                }
+                ImGui::PopID();
+            };
+            const auto edit_choice_text = [&](std::size_t ci, const char* label,
+                                              core::ChoiceField field, std::string* value) {
+                const std::string key = node->id + "/" + std::to_string(ei) + "/c" +
+                                        std::to_string(ci) + "/" + label;
+                ImGui::PushID(key.c_str());
+                ImGui::TextUnformatted(label);
+                const std::string before = *value;
+                ImGui::InputText("##v", value);
+                if (ImGui::IsItemActivated()) action_edit_text_[key] = before;
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    const auto it = action_edit_text_.find(key);
+                    if (it != action_edit_text_.end()) {
+                        const std::string after = *value;
+                        if (after != it->second) {
+                            *value = it->second;
+                            context.commands.dispatch(
+                                std::make_unique<core::SetChoiceFieldCommand>(
+                                    scene, node->id, ei, ci, field, after));
+                        }
+                        action_edit_text_.erase(it);
+                    }
+                }
+                ImGui::PopID();
+            };
+            const auto edit_num = [&](const char* label, core::NumberField field, double* value) {
+                const std::string key = node->id + "/" + std::to_string(ei) + "/" + label;
+                ImGui::PushID(key.c_str());
+                ImGui::TextUnformatted(label);
+                const double before = *value;
+                ImGui::InputDouble("##v", value, 0.0, 0.0, "%.0f");
+                if (ImGui::IsItemActivated()) action_edit_num_[key] = before;
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    const auto it = action_edit_num_.find(key);
+                    if (it != action_edit_num_.end()) {
+                        const double after = *value;
+                        if (after != it->second) {
+                            *value = it->second;
+                            context.commands.dispatch(
+                                std::make_unique<core::SetActionNumberCommand>(
+                                    scene, node->id, ei, field, after));
+                        }
+                        action_edit_num_.erase(it);
+                    }
+                }
+                ImGui::PopID();
+            };
+
+            // 按类型渲染可编辑字段。
+            using gal::ir::ActionType;
+            switch (ea.type) {
+                case ActionType::Say:
+                    edit_text("说话人", core::ActionField::Speaker, &ea.speaker);
+                    edit_text("正文", core::ActionField::Text, &ea.text);
+                    edit_text("语音", core::ActionField::Voice, &ea.voice);
+                    break;
+                case ActionType::Jump:
+                    edit_text("目标节点", core::ActionField::TargetNode, &ea.target_node);
+                    break;
+                case ActionType::Background:
+                    edit_text("资源 id", core::ActionField::ResourceId, &ea.resource_id);
+                    break;
+                case ActionType::Sprite:
+                    edit_text("资源 id", core::ActionField::ResourceId, &ea.resource_id);
+                    edit_text("槽位", core::ActionField::Slot, &ea.slot);
+                    edit_num("淡入淡出(ms)", core::NumberField::FadeMs, &ea.fade_ms);
+                    break;
+                case ActionType::Audio:
+                    edit_text("资源 id", core::ActionField::ResourceId, &ea.resource_id);
+                    edit_text("通道", core::ActionField::AudioChannel, &ea.audio_channel);
+                    edit_text("操作", core::ActionField::AudioOp, &ea.audio_op);
+                    break;
+                case ActionType::SetVariable:
+                    edit_text("变量名", core::ActionField::VariableName, &ea.variable_name);
+                    edit_text("值", core::ActionField::VariableValue, &ea.variable_value);
+                    break;
+                case ActionType::Condition:
+                    edit_text("表达式", core::ActionField::Expression, &ea.expression);
+                    edit_text("真→", core::ActionField::TrueNode, &ea.true_node);
+                    edit_text("假→", core::ActionField::FalseNode, &ea.false_node);
+                    break;
+                case ActionType::Wait:
+                    edit_num("时长(ms)", core::NumberField::DurationMs, &ea.duration_ms);
+                    break;
+                case ActionType::Choice:
+                    for (std::size_t c = 0; c < ea.choices.size(); ++c) {
+                        ImGui::TextDisabled("选项 %zu", c + 1);
+                        edit_choice_text(c, "文本", core::ChoiceField::Text, &ea.choices[c].text);
+                        edit_choice_text(c, "目标", core::ChoiceField::TargetNode,
+                                         &ea.choices[c].target_node);
+                        ImGui::Separator();
+                    }
+                    break;
+                case ActionType::End:
+                    ImGui::TextDisabled("（结束当前节点：无可编辑字段）");
+                    break;
+                default: break;
+            }
+            ImGui::Separator();
+            if (ImGui::SmallButton("收起")) action_view_expanded_ = -1;
+            ImGui::SameLine();
+            ImGui::TextDisabled("改动可 Ctrl+Z 撤销");
+        }
+        ImGui::End();
     }
 }
 
