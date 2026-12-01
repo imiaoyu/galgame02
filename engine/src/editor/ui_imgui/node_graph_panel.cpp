@@ -232,15 +232,22 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     ImGui::SameLine();
     ImGui::TextDisabled("› Action 序列 (%zu)", node->actions.size());
     ImGui::SameLine();
-    ImGui::TextDisabled("· 点卡片展开详情；编辑请用右侧「剧情编辑」面板");
+    ImGui::TextDisabled("· 点节点盒展开详情；编辑请用右侧「剧情编辑」面板");
     ImGui::Separator();
 
-    // ---- Action 卡片列表：按执行顺序纵向排列，每张卡片 = 类型色条 + 标签 + 参数摘要 ----
+    // ---- Action 节点流：每条 Action 画成一个「节点盒」，纵向串成执行流 ----
+    // 视觉与节点图一致：圆角盒 + 标题栏 + 左右端口圆点 + 贝塞尔连线（上盒出口 → 下盒入口），
+    // 强调「按顺序执行」。点盒子切换展开态看详情。Action 仍是节点内部数据，运行时零影响。
     ImGui::BeginChild("action_view_scroll", ImVec2(0.0f, 0.0f), false);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    // 卡片最大宽度：宽屏上不要一张卡横跨整行（可读性差），收在 640px 内居中。
-    const float card_w = std::min(avail_w - 16.0f, 640.0f);
-    const float card_x = (avail_w - card_w) * 0.5f;
+    const float pad = 10.0f;
+    // 盒子尺寸：宽度收在 320px 内居中；标题栏固定高，本体按展开/收起伸缩。
+    const float box_w = std::min(avail_w - 40.0f, 320.0f);
+    const float box_x = (avail_w - box_w) * 0.5f;
+    const float title_h = ImGui::GetTextLineHeight() + 10.0f;
+    const float body_h_collapsed = ImGui::GetTextLineHeight() + 12.0f;
+    const float gap = 30.0f;   // 两盒之间留给贝塞尔连线的高度
 
     if (node->actions.empty()) {
         ImGui::Dummy(ImVec2(0.0f, 24.0f));
@@ -251,48 +258,86 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
         return;
     }
 
+    // 先算每个盒子的屏幕矩形（展开态更高），再统一画连线（盒压在连线上）与盒子。
+    struct ActBox { ImVec2 mn, mx; ImVec2 in_port, out_port; };
+    std::vector<ActBox> boxes;
+    boxes.reserve(node->actions.size());
+    float cur_y = ImGui::GetCursorScreenPos().y + 8.0f;
+    for (std::size_t i = 0; i < node->actions.size(); ++i) {
+        const bool expanded = (action_view_expanded_ == static_cast<int>(i));
+        const float body_h = expanded ? body_h_collapsed
+                                            + ImGui::GetTextLineHeightWithSpacing() * 2.2f
+                                      : body_h_collapsed;
+        const float box_h = title_h + body_h;
+        const ImVec2 mn(ImGui::GetCursorScreenPos().x + box_x, cur_y);
+        const ImVec2 mx(mn.x + box_w, mn.y + box_h);
+        ActBox b;
+        b.mn = mn; b.mx = mx;
+        b.in_port = ImVec2(mn.x + box_w * 0.5f, mn.y);             // 入口：上边中点
+        b.out_port = ImVec2(mn.x + box_w * 0.5f, mx.y);            // 出口：下边中点
+        boxes.push_back(b);
+        cur_y = mx.y + gap;
+    }
+
+    const ImU32 text_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary));
+    const ImU32 text_secondary = to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary));
+    const ImU32 port_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary));
+    const ImU32 link_col = to_imgui_color(theme.color(gal::ui::ThemeColor::LinkDefault));
+
+    // 连线：上盒出口 → 下盒入口（贝塞尔，出口在下、入口在上，控制点竖向撑开）。
+    for (std::size_t i = 0; i + 1 < boxes.size(); ++i) {
+        const ImVec2 p1 = boxes[i].out_port;
+        const ImVec2 p2 = boxes[i + 1].in_port;
+        const float dx = std::clamp((p2.y - p1.y) * 0.5f, 12.0f, gap);
+        dl->AddBezierCubic(p1, ImVec2(p1.x, p1.y + dx),
+                           ImVec2(p2.x, p2.y - dx), p2, link_col, 2.0f);
+        // 入口箭头。
+        const float a = 6.0f;
+        dl->AddTriangleFilled(p2, ImVec2(p2.x - a, p2.y - a * 0.6f),
+                              ImVec2(p2.x + a, p2.y - a * 0.6f), link_col);
+    }
+
+    // 盒子本体（先画连线，盒子覆盖其上）。
     for (std::size_t i = 0; i < node->actions.size(); ++i) {
         const gal::ir::Action& a = node->actions[i];
         const gal::ir::ActionMetaEntry& meta = gal::ir::action_meta(a.type);
         const bool expanded = (action_view_expanded_ == static_cast<int>(i));
+        const ActBox& b = boxes[i];
 
-        // 卡片圆角背景（含选中态高亮边框）。先算高度再画底色，保证文字压在底色之上。
-        const ImVec2 row_min = ImGui::GetCursorScreenPos();
-        const float pad = 10.0f;
-        const float type_line_h = ImGui::GetTextLineHeight();
-        const float detail_h = expanded ? ImGui::GetTextLineHeightWithSpacing() * 2.2f : 0.0f;
-        const float card_h = pad * 2.0f + type_line_h + detail_h;
-        const ImVec2 row_max(row_min.x + card_x + card_w, row_min.y + card_h);
-
-        ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x, row_min.y));
-        // 命中整张卡片：透明按钮，点一下切换展开态。
+        // 命中整盒：透明按钮，点一下切换展开态（PushID 用下标，避免同 ID 撞车）。
+        ImGui::SetCursorScreenPos(b.mn);
         ImGui::PushID(static_cast<int>(i));
-        const bool clicked = ImGui::InvisibleButton("##card", ImVec2(card_w, card_h));
+        const bool clicked = ImGui::InvisibleButton("##actbox",
+                                                    ImVec2(box_w, b.mx.y - b.mn.y));
         ImGui::PopID();
 
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImU32 bg = to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised));
+        const float rounding = 8.0f;
         const ImU32 border = expanded
             ? to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary))
             : to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
-        dl->AddRectFilled(row_min, row_max, bg, 6.0f);
-        dl->AddRect(row_min, row_max, border, 6.0f, 0, expanded ? 2.0f : 1.0f);
+        // 本体底色 + 标题栏（节点图同款：标题栏用 BgRaised，圆角只在上两角）。
+        dl->AddRectFilled(b.mn, b.mx,
+                          to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBg)), rounding);
+        dl->AddRectFilled(b.mn, ImVec2(b.mx.x, b.mn.y + title_h),
+                          to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)),
+                          rounding, ImDrawFlags_RoundTop);
+        dl->AddRect(b.mn, b.mx, border, rounding, 0, expanded ? 2.0f : 1.5f);
+        dl->AddLine(ImVec2(b.mn.x, b.mn.y + title_h),
+                    ImVec2(b.mx.x, b.mn.y + title_h), border, 1.0f);
         // 左侧类型色竖条：一眼区分动作类型（背景/立绘/对白…），与 Inspector 圆点同色。
-        dl->AddRectFilled(row_min, ImVec2(row_min.x + 4.0f, row_max.y),
+        dl->AddRectFilled(b.mn, ImVec2(b.mn.x + 4.0f, b.mx.y),
                           static_cast<ImU32>(0xFF000000u | static_cast<ImU32>(meta.color_hex)),
-                          6.0f, ImDrawFlags_RoundCornersLeft);
+                          rounding, ImDrawFlags_RoundCornersLeft);
 
-        // 第一行：序号 + 类型中文标签 + 摘要。
-        const ImVec2 t0(row_min.x + card_x + pad, row_min.y + pad);
-        char head[160];
+        // 标题栏：序号 + 类型中文标签。
+        char head[64];
         std::snprintf(head, sizeof(head), "%zu. %s", i + 1, meta.label_zh);
-        dl->AddText(t0, to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary)), head);
-        const float label_w = ImGui::CalcTextSize(head).x;
-        dl->AddText(ImVec2(t0.x + label_w + 14.0f, t0.y),
-                    to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)),
-                    action_summary(a).c_str());
+        const float fs = ImGui::GetFontSize();
+        dl->AddText(ImVec2(b.mn.x + pad, b.mn.y + (title_h - fs) * 0.5f), text_color, head);
 
-        // 展开态：补两行关键参数明细（只读，完整编辑走剧情编辑面板）。
+        // 本体：参数摘要（收起）；展开再补两行关键明细（只读，完整编辑走剧情编辑面板）。
+        const ImVec2 body0(b.mn.x + pad, b.mn.y + title_h + 6.0f);
+        dl->AddText(body0, text_secondary, action_summary(a).c_str());
         if (expanded) {
             std::string d1, d2;
             switch (a.type) {
@@ -315,33 +360,35 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
                     d2 = "真→" + a.true_node + "  假→" + a.false_node; break;
                 case gal::ir::ActionType::Wait:
                     d1 = "时长: " + std::to_string(static_cast<int>(a.duration_ms)) + " ms"; break;
-                case gal::ir::ActionType::Choice:
-                    d1 = "选项数: " + std::to_string(a.choices.size()); break;
+                case gal::ir::ActionType::Choice: {
+                    d1 = "选项:";
+                    for (const auto& c : a.choices) d1 += " " + c.text;
+                    break;
+                }
                 default: break;
             }
-            const ImVec2 dpos(row_min.x + card_x + pad, row_min.y + pad + type_line_h + 4.0f);
-            if (!d1.empty()) dl->AddText(dpos,
-                to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)), d1.c_str());
-            if (!d2.empty()) dl->AddText(ImVec2(dpos.x, dpos.y + ImGui::GetTextLineHeightWithSpacing()),
-                to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)), d2.c_str());
+            const float lh = ImGui::GetTextLineHeightWithSpacing();
+            const ImVec2 dpos(b.mn.x + pad, body0.y + ImGui::GetTextLineHeight() + 4.0f);
+            if (!d1.empty()) dl->AddText(dpos, text_secondary, d1.c_str());
+            if (!d2.empty()) dl->AddText(ImVec2(dpos.x, dpos.y + lh), text_secondary, d2.c_str());
         }
 
+        // 端口圆点：入口（上）实心小、出口（下）实心，强调数据流向。
+        dl->AddCircleFilled(b.in_port, 5.0f,
+                            to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)));
+        dl->AddCircle(b.in_port, 5.0f, port_color, 0, 1.5f);
+        dl->AddCircleFilled(b.out_port, 5.0f,
+                            to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)));
+        dl->AddCircle(b.out_port, 5.0f, port_color, 0, 1.5f);
+
         if (clicked) {
-            // 点同一张卡片收起；点别的卡片展开它。
+            // 点同一盒收起；点别的盒展开它。
             action_view_expanded_ = expanded ? -1 : static_cast<int>(i);
         }
-        // 卡片之间的下行箭头：强调"按顺序执行"。
-        if (i + 1 < node->actions.size()) {
-            ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x + pad, row_max.y));
-            ImGui::Dummy(ImVec2(card_w, 10.0f));
-            const ImVec2 a0(row_min.x + card_x + 22.0f, row_max.y);
-            dl->AddLine(a0, ImVec2(a0.x, a0.y + 10.0f),
-                        to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary)), 1.5f);
-        } else {
-            ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x + pad, row_max.y));
-            ImGui::Dummy(ImVec2(card_w, 4.0f));
-        }
     }
+    // 让最后一个盒子下方留白，便于滚动到底。
+    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, cur_y));
+    ImGui::Dummy(ImVec2(box_w, 8.0f));
     ImGui::EndChild();
 }
 
