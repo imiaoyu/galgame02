@@ -183,6 +183,8 @@ private:
     bool screenshot_done_ = false;
     float screenshot_warmup_ = 0.0f;
     float editor_time_ = 0.0f;          // 编辑器演出时钟（进游戏态后累加），供截图预热门控
+    int screenshot_frame_ = 0;          // 每帧都累加的帧计数：编辑态 editor_time_ 不前进，
+                                        // 靠它保证「停靠布局建立后」才抓，避免第一帧抓到空画布。
     bool autorun_pending_ = false;      // GAL_EDITOR_AUTORUN=1：初始化完成即自动进游戏态
 
     // 由 SdlImguiHost 的 post_render_hook 在「帧已画到 back buffer、swap 之前」调用：

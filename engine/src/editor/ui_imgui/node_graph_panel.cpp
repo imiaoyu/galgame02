@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -953,6 +954,13 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         // ---- 节点 ----
         const ImU32 text_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary));
         const ImU32 text_secondary = to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary));
+        // 先统计每个父节点 id 的子节点数：用于在标题栏画「子层」角标，让作者一眼看出
+        // 哪些节点能双击进入子层（没有角标的节点双击无反应，避免误以为功能坏了）。
+        // 与双击 / 右键「进入此节点的子层」的 has_child 判定完全同口径（按 parent_id 计数）。
+        std::map<std::string, int> child_counts;
+        for (const gal::ir::Node& n : scene->nodes) {
+            if (!n.parent_id.empty()) ++child_counts[n.parent_id];
+        }
         // 选中态按 node_id 集合比对：多选时同一套口径——把选区 EntityId 解析回 node_id
         // 再和 node.id 比，而不是直接比"下标派生的 EntityId"。节点增删 / 撤销 / 重排后
         // 下标会变，按 id 比对选中框才会一直套在同一批节点上（和 Inspector / 剧情编辑一致）。
@@ -988,6 +996,28 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                         selected ? to_imgui_color(theme.color(gal::ui::ThemeColor::TextOnAccent))
                                  : text_color,
                         node.title.c_str());
+            // 标题栏右侧「子层」角标：本节点有子节点时显示「⧉N」（N=子节点数），提示可双击
+            // 进入子层。没有角标 = 没有子节点，双击无反应——把「能不能双击进去」变成一眼可见，
+            // 消除「双击父节点没进去」的困惑（Action 数 ≠ 子节点数，此前完全看不出能否进入）。
+            const auto cc_it = child_counts.find(node.id);
+            if (cc_it != child_counts.end() && cc_it->second > 0) {
+                const std::string badge = std::to_string(cc_it->second) + " 子层";
+                const float badge_fs = font_size * 0.78f;
+                const ImVec2 badge_sz = ImGui::CalcTextSize(badge.c_str());
+                const float badge_w = badge_sz.x + 12.0f * zoom_;
+                const float badge_h = title_h - 6.0f * zoom_;
+                const ImVec2 bmin(rect.second.x - badge_w - 7.0f * zoom_,
+                                  rect.first.y + 3.0f * zoom_);
+                const ImVec2 bmax(rect.second.x - 7.0f * zoom_, bmin.y + badge_h);
+                dl->AddRectFilled(bmin, bmax,
+                                  to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary)),
+                                  badge_h * 0.5f);
+                dl->AddText(ImGui::GetFont(), badge_fs,
+                            ImVec2(bmin.x + 6.0f * zoom_,
+                                   bmin.y + (badge_h - badge_sz.y) * 0.5f),
+                            to_imgui_color(theme.color(gal::ui::ThemeColor::TextOnAccent)),
+                            badge.c_str());
+            }
             dl->PopClipRect();
 
             const std::string count_text = std::to_string(node.actions.size()) + " 个 Action";

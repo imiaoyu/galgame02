@@ -1918,10 +1918,17 @@ void EditorApp::exit_game() {
 
 // 截图冒烟捕获：由 post_render_hook 在「帧已画到 back buffer、swap 之前」调用。
 // 读 GL 默认 framebuffer（此刻是本帧完整画面：背景+立绘+雪/雨+滤镜+UI），翻转行序后
-// 编码 PNG 落盘。预热门控：演出时钟 editor_time_ 未推进到 screenshot_warmup_ 时不落盘，
-// 让雪/雨先铺满（粒子 start_delay 错开出生），再抓「全面铺开」的观感帧。与播放器一致。
+// 编码 PNG 落盘。预热门控分两层：
+//   ① 帧计数 screenshot_frame_：编辑态 editor_time_ 不前进（只在 update_game 累加），若只看
+//      时间会在第一帧就抓到「停靠布局还没建立」的空画布。先等 kMinUiFrames 帧，让 ImGui
+//      停靠/面板/节点图都画出来。
+//   ② 演出时钟 editor_time_（仅游戏态有效）：等雪/雨铺满（粒子 start_delay 错开出生），
+//      再抓「全面铺开」的观感帧。与播放器一致。
 void EditorApp::capture_frame_png() {
     if (screenshot_path_.empty() || screenshot_done_) return;
+    ++screenshot_frame_;
+    constexpr int kMinUiFrames = 30;   // 停靠布局建立所需的兜底帧数（~0.5s@60fps）
+    if (screenshot_frame_ < kMinUiFrames) return;
     if (editor_time_ < screenshot_warmup_) return;
 
     GLint viewport[4] = {0, 0, 0, 0};
