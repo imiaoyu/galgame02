@@ -44,6 +44,15 @@ public:
     // 传空串表示回到顶层。供工程树等外部入口复用。
     void enter_level(const std::string& parent_id);
 
+    // ---- Action 视图（双击节点钻入：把该节点的 Action 序列显示成卡片）----
+    // 双击节点 -> enter_action_view(node.id)：画布切到该节点的 Action 序列视图，
+    // 每条 Action 渲染成一张卡片（类型色圆点 + 中文标签 + 参数摘要），按执行顺序排列，
+    // 可点开看详情。Action 仍是节点内部数据（不变成真 IR 节点），运行时零影响。
+    // action_view_node_id_ 为空串表示正常节点图；非空表示正在看该节点的 Action 视图。
+    void enter_action_view(const std::string& node_id);
+    void exit_action_view();
+    void draw_action_view(core::AppContext& context, gal::ir::Scene* scene);
+
     // 菜单 / 快捷键新增节点：放在当前视图中心，避免落在看不见的坐标上。
     void add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type);
 
@@ -59,6 +68,11 @@ private:
     // 当前画布层级：空串 = 顶层，否则为父节点的 id。只影响显示/导航，不进 IR。
     // 进入子层时重置平移，回到父层保留原平移由简单起见也重置（避免停留在看不见的坐标）。
     std::string current_parent_id_;
+
+    // Action 视图：非空表示正在钻入查看该节点 id 的 Action 序列（双击节点进入）。
+    // 纯编辑器视图状态，不进 IR；空串表示正常节点图。展开详情的下标单独记。
+    std::string action_view_node_id_;
+    int action_view_expanded_ = -1;   // Action 视图里展开详情的卡片下标，-1 = 全部收起
 
     // 进入子层后请求把本层节点居中（下一帧画布尺寸已知时执行，处理完清零）。
     bool center_level_request_ = false;

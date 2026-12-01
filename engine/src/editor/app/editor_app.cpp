@@ -1843,6 +1843,13 @@ bool EditorApp::initialize(const std::string& title) {
         && autorun[0] != '\0' && std::strcmp(autorun, "0") != 0) {
         autorun_pending_ = true;  // run() 首帧进游戏态（此时面板/资源根已就绪）
     }
+    // ★ 截图冒烟：GAL_EDITOR_ACTION_VIEW=<node_id> 启动即钻入该节点的 Action 视图，
+    //   免手点双击（沙箱无鼠标也能测）。端到端确认 Action 卡片渲染是否正常。
+    if (node_graph_ != nullptr) {
+        if (const char* av = std::getenv("GAL_EDITOR_ACTION_VIEW"); av != nullptr && av[0] != '\0') {
+            node_graph_->enter_action_view(av);
+        }
+    }
     load_read_marks();
     return true;
 }

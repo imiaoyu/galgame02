@@ -41,6 +41,59 @@ ImU32 to_imgui_color(std::uint32_t rgba) {
     return gal::util::theme_to_imcol32(rgba);
 }
 
+// 把一条 Action 转成一行参数摘要（Action 视图卡片副标题用）。按类型取最有辨识度的字段，
+// 长文本截断，避免卡片被一句对白撑爆。纯展示，不改 IR。
+std::string action_summary(const gal::ir::Action& a) {
+    using gal::ir::ActionType;
+    std::string s;
+    switch (a.type) {
+        case ActionType::Say: {
+            if (!a.speaker.empty()) s += a.speaker + "：";
+            s += a.text;
+            break;
+        }
+        case ActionType::Choice: {
+            s += std::to_string(a.choices.size()) + " 项：";
+            for (std::size_t i = 0; i < a.choices.size(); ++i) {
+                if (i > 0) s += " / ";
+                s += a.choices[i].text;
+            }
+            break;
+        }
+        case ActionType::Jump:
+            s += "→ " + a.target_node;
+            break;
+        case ActionType::SetVariable:
+            s += a.variable_name + " = " + a.variable_value;
+            break;
+        case ActionType::Condition:
+            s += a.expression + " ? " + (a.true_node.empty() ? "(空)" : a.true_node)
+               + " : " + (a.false_node.empty() ? "(空)" : a.false_node);
+            break;
+        case ActionType::Background:
+            s += a.resource_id;
+            break;
+        case ActionType::Sprite: {
+            if (a.resource_id.empty()) { s += "隐藏"; break; }
+            if (!a.slot.empty()) s += a.slot + " ← ";
+            s += a.resource_id;
+            break;
+        }
+        case ActionType::Audio:
+            s += a.audio_channel + " " + a.audio_op + " " + a.resource_id;
+            break;
+        case ActionType::Wait:
+            s += std::to_string(static_cast<int>(a.duration_ms)) + " ms";
+            break;
+        case ActionType::End:
+            s += "结束当前节点";
+            break;
+    }
+    // 截断过长摘要（对白/选项文本可能很长），卡片副标题只留一行。
+    if (s.size() > 48) s = s.substr(0, 48) + "…";
+    return s;
+}
+
 // 引用类别 -> 连线颜色。业务语义只由 ir::for_each_node_ref 决定，这里只挑颜色。
 ImU32 link_color(const gal::ui::Theme& theme, gal::ir::NodeRefKind kind) {
     switch (kind) {
@@ -145,6 +198,153 @@ void NodeGraphPanel::enter_level(const std::string& parent_id) {
     center_level_request_ = true;
 }
 
+void NodeGraphPanel::enter_action_view(const std::string& node_id) {
+    // 钻入某节点的 Action 视图：记下节点 id，重置展开态。纯编辑器视图切换，不改 IR。
+    action_view_node_id_ = node_id;
+    action_view_expanded_ = -1;
+    pan_x_ = 0.0f;
+    pan_y_ = 0.0f;
+    drag_node_ = -1;
+    drag_group_.clear();
+    marquee_active_ = false;
+    context_node_ = -1;
+}
+
+void NodeGraphPanel::exit_action_view() {
+    // 退出 Action 视图回到节点图：清节点 id 与展开态即可，节点图沿用进入前的平移/缩放。
+    action_view_node_id_.clear();
+    action_view_expanded_ = -1;
+}
+
+void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene* scene) {
+    const gal::ir::Node* node = scene->find_node(action_view_node_id_);
+    if (node == nullptr) { exit_action_view(); return; }
+    const gal::ui::Theme& theme = context.theme;
+
+    // ---- 顶部条：返回节点图 + 面包屑（场景 › 节点名 › Action 序列）----
+    if (ImGui::SmallButton("← 返回节点图")) { exit_action_view(); return; }
+    ImGui::SameLine();
+    const char* scene_label = scene->title.empty() ? scene->id.c_str() : scene->title.c_str();
+    ImGui::TextDisabled("%s  ›", scene_label);
+    ImGui::SameLine();
+    const char* node_label = node->title.empty() ? node->id.c_str() : node->title.c_str();
+    ImGui::TextUnformatted(node_label);
+    ImGui::SameLine();
+    ImGui::TextDisabled("› Action 序列 (%zu)", node->actions.size());
+    ImGui::SameLine();
+    ImGui::TextDisabled("· 点卡片展开详情；编辑请用右侧「剧情编辑」面板");
+    ImGui::Separator();
+
+    // ---- Action 卡片列表：按执行顺序纵向排列，每张卡片 = 类型色条 + 标签 + 参数摘要 ----
+    ImGui::BeginChild("action_view_scroll", ImVec2(0.0f, 0.0f), false);
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    // 卡片最大宽度：宽屏上不要一张卡横跨整行（可读性差），收在 640px 内居中。
+    const float card_w = std::min(avail_w - 16.0f, 640.0f);
+    const float card_x = (avail_w - card_w) * 0.5f;
+
+    if (node->actions.empty()) {
+        ImGui::Dummy(ImVec2(0.0f, 24.0f));
+        ImGui::TextDisabled("这个节点还没有任何 Action。");
+        ImGui::SameLine();
+        ImGui::TextDisabled("在右侧「剧情编辑」面板为它添加指令。");
+        ImGui::EndChild();
+        return;
+    }
+
+    for (std::size_t i = 0; i < node->actions.size(); ++i) {
+        const gal::ir::Action& a = node->actions[i];
+        const gal::ir::ActionMetaEntry& meta = gal::ir::action_meta(a.type);
+        const bool expanded = (action_view_expanded_ == static_cast<int>(i));
+
+        // 卡片圆角背景（含选中态高亮边框）。先算高度再画底色，保证文字压在底色之上。
+        const ImVec2 row_min = ImGui::GetCursorScreenPos();
+        const float pad = 10.0f;
+        const float type_line_h = ImGui::GetTextLineHeight();
+        const float detail_h = expanded ? ImGui::GetTextLineHeightWithSpacing() * 2.2f : 0.0f;
+        const float card_h = pad * 2.0f + type_line_h + detail_h;
+        const ImVec2 row_max(row_min.x + card_x + card_w, row_min.y + card_h);
+
+        ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x, row_min.y));
+        // 命中整张卡片：透明按钮，点一下切换展开态。
+        ImGui::PushID(static_cast<int>(i));
+        const bool clicked = ImGui::InvisibleButton("##card", ImVec2(card_w, card_h));
+        ImGui::PopID();
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 bg = to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised));
+        const ImU32 border = expanded
+            ? to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary))
+            : to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
+        dl->AddRectFilled(row_min, row_max, bg, 6.0f);
+        dl->AddRect(row_min, row_max, border, 6.0f, 0, expanded ? 2.0f : 1.0f);
+        // 左侧类型色竖条：一眼区分动作类型（背景/立绘/对白…），与 Inspector 圆点同色。
+        dl->AddRectFilled(row_min, ImVec2(row_min.x + 4.0f, row_max.y),
+                          static_cast<ImU32>(0xFF000000u | static_cast<ImU32>(meta.color_hex)),
+                          6.0f, ImDrawFlags_RoundCornersLeft);
+
+        // 第一行：序号 + 类型中文标签 + 摘要。
+        const ImVec2 t0(row_min.x + card_x + pad, row_min.y + pad);
+        char head[160];
+        std::snprintf(head, sizeof(head), "%zu. %s", i + 1, meta.label_zh);
+        dl->AddText(t0, to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary)), head);
+        const float label_w = ImGui::CalcTextSize(head).x;
+        dl->AddText(ImVec2(t0.x + label_w + 14.0f, t0.y),
+                    to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)),
+                    action_summary(a).c_str());
+
+        // 展开态：补两行关键参数明细（只读，完整编辑走剧情编辑面板）。
+        if (expanded) {
+            std::string d1, d2;
+            switch (a.type) {
+                case gal::ir::ActionType::Say:
+                    d1 = "说话人: " + (a.speaker.empty() ? std::string("(无)") : a.speaker);
+                    d2 = "语音: " + (a.voice.empty() ? std::string("(无)") : a.voice);
+                    break;
+                case gal::ir::ActionType::Jump:
+                    d1 = "目标节点: " + a.target_node; break;
+                case gal::ir::ActionType::Background:
+                case gal::ir::ActionType::Sprite:
+                case gal::ir::ActionType::Audio:
+                    d1 = "资源 id: " + (a.resource_id.empty() ? std::string("(无)") : a.resource_id);
+                    d2 = a.slot.empty() ? std::string() : ("槽位: " + a.slot);
+                    break;
+                case gal::ir::ActionType::SetVariable:
+                    d1 = "变量: " + a.variable_name; d2 = "值: " + a.variable_value; break;
+                case gal::ir::ActionType::Condition:
+                    d1 = "表达式: " + a.expression;
+                    d2 = "真→" + a.true_node + "  假→" + a.false_node; break;
+                case gal::ir::ActionType::Wait:
+                    d1 = "时长: " + std::to_string(static_cast<int>(a.duration_ms)) + " ms"; break;
+                case gal::ir::ActionType::Choice:
+                    d1 = "选项数: " + std::to_string(a.choices.size()); break;
+                default: break;
+            }
+            const ImVec2 dpos(row_min.x + card_x + pad, row_min.y + pad + type_line_h + 4.0f);
+            if (!d1.empty()) dl->AddText(dpos,
+                to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)), d1.c_str());
+            if (!d2.empty()) dl->AddText(ImVec2(dpos.x, dpos.y + ImGui::GetTextLineHeightWithSpacing()),
+                to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)), d2.c_str());
+        }
+
+        if (clicked) {
+            // 点同一张卡片收起；点别的卡片展开它。
+            action_view_expanded_ = expanded ? -1 : static_cast<int>(i);
+        }
+        // 卡片之间的下行箭头：强调"按顺序执行"。
+        if (i + 1 < node->actions.size()) {
+            ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x + pad, row_max.y));
+            ImGui::Dummy(ImVec2(card_w, 10.0f));
+            const ImVec2 a0(row_min.x + card_x + 22.0f, row_max.y);
+            dl->AddLine(a0, ImVec2(a0.x, a0.y + 10.0f),
+                        to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary)), 1.5f);
+        } else {
+            ImGui::SetCursorScreenPos(ImVec2(row_min.x + card_x + pad, row_max.y));
+            ImGui::Dummy(ImVec2(card_w, 4.0f));
+        }
+    }
+    ImGui::EndChild();
+}
+
 void NodeGraphPanel::add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type) {
     gal::ir::Scene* scene = current_scene(context);
     if (scene == nullptr) return;
@@ -160,6 +360,17 @@ void NodeGraphPanel::add_node_at_view_center(core::AppContext& context, gal::ir:
 
 void NodeGraphPanel::draw(core::AppContext& context) {
     gal::ir::Scene* scene = current_scene(context);
+
+    // ---- Action 视图分流：双击节点钻入后，画布改为渲染该节点的 Action 序列卡片 ----
+    // 节点被删 / 撤销后 id 解析不到时自动退回节点图，避免停在悬空视图。
+    if (!action_view_node_id_.empty()) {
+        if (scene == nullptr || scene->find_node(action_view_node_id_) == nullptr) {
+            exit_action_view();
+        } else {
+            draw_action_view(context, scene);
+            return;
+        }
+    }
 
     // ---- 当前层级可见节点数：工具栏 / 空画布提示用 ----
     // 有效父节点沿 parent_id 链向上回溯：父节点暂时不存在（孤立层）或已到顶层时按顶层处理，
@@ -756,19 +967,13 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             if (hit >= 0) {
                 const std::size_t index = static_cast<std::size_t>(hit);
                 const gal::ir::Node& node = scene->nodes[index];
-                // 双击节点本体：进入它的子层（有子节点时才进，避免误双击困在空层）。
+                // 双击节点本体：进入它的 Action 视图——把该节点的指令序列（Action）显示成
+                // 一列卡片，按执行顺序排列，点卡片看详情。这是"钻进节点看内部"的主入口，
+                // 任意节点都能进（节点至少有指令可看）。parent_id 子层导航改由右键菜单
+                // 「进入此节点的子层」承担，两者不再抢双击。
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    bool has_child = false;
-                    for (const gal::ir::Node& other : scene->nodes) {
-                        if (other.parent_id == node.id) {
-                            has_child = true;
-                            break;
-                        }
-                    }
-                    if (has_child) {
-                        enter_level(node.id);
-                        return;
-                    }
+                    enter_action_view(node.id);
+                    return;
                 }
                 const bool was_selected = selected_ids.count(node.id) != 0;
                 // Shift / Ctrl + 点击：切换该节点的选中（多选 / 减选）。
