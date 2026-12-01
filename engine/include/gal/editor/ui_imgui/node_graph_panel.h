@@ -73,6 +73,13 @@ private:
     // 纯编辑器视图状态，不进 IR；空串表示正常节点图。展开详情的下标单独记。
     std::string action_view_node_id_;
     int action_view_expanded_ = -1;   // Action 视图里展开详情的卡片下标，-1 = 全部收起
+    // Action 视图画布的平移/缩放（横向流程布局，交互与节点图一致：滚轮缩放、拖拽平移）。
+    // 复用 pan_x_/pan_y_/zoom_（进视图时重置），下面只存拖拽锚点。
+    bool action_panning_ = false;         // 正在拖拽平移 Action 视图画布
+    float action_pan_anchor_x_ = 0.0f;    // 拖拽起始鼠标 x（屏幕）
+    float action_pan_anchor_y_ = 0.0f;    // 拖拽起始鼠标 y（屏幕）
+    float action_pan_start_x_ = 0.0f;     // 拖拽起始的 pan_x_
+    float action_pan_start_y_ = 0.0f;     // 拖拽起始的 pan_y_
 
     // 进入子层后请求把本层节点居中（下一帧画布尺寸已知时执行，处理完清零）。
     bool center_level_request_ = false;

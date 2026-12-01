@@ -199,11 +199,13 @@ void NodeGraphPanel::enter_level(const std::string& parent_id) {
 }
 
 void NodeGraphPanel::enter_action_view(const std::string& node_id) {
-    // 钻入某节点的 Action 视图：记下节点 id，重置展开态。纯编辑器视图切换，不改 IR。
+    // 钻入某节点的 Action 视图：记下节点 id，重置展开态与平移/缩放。纯编辑器视图切换，不改 IR。
     action_view_node_id_ = node_id;
     action_view_expanded_ = -1;
     pan_x_ = 0.0f;
     pan_y_ = 0.0f;
+    zoom_ = 1.0f;
+    action_panning_ = false;
     drag_node_ = -1;
     drag_group_.clear();
     marquee_active_ = false;
@@ -220,6 +222,7 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     const gal::ir::Node* node = scene->find_node(action_view_node_id_);
     if (node == nullptr) { exit_action_view(); return; }
     const gal::ui::Theme& theme = context.theme;
+    ImGuiIO& io = ImGui::GetIO();
 
     // ---- 顶部条：返回节点图 + 面包屑（场景 › 节点名 › Action 序列）----
     if (ImGui::SmallButton("← 返回节点图")) { exit_action_view(); return; }
@@ -232,51 +235,117 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     ImGui::SameLine();
     ImGui::TextDisabled("› Action 序列 (%zu)", node->actions.size());
     ImGui::SameLine();
-    ImGui::TextDisabled("· 点节点盒展开详情；编辑请用右侧「剧情编辑」面板");
+    ImGui::TextDisabled("· 滚轮缩放 / 拖拽平移 / 点节点盒展开详情；编辑走右侧「剧情编辑」");
     ImGui::Separator();
 
-    // ---- Action 节点流：每条 Action 画成一个「节点盒」，纵向串成执行流 ----
-    // 视觉与节点图一致：圆角盒 + 标题栏 + 左右端口圆点 + 贝塞尔连线（上盒出口 → 下盒入口），
-    // 强调「按顺序执行」。点盒子切换展开态看详情。Action 仍是节点内部数据，运行时零影响。
-    ImGui::BeginChild("action_view_scroll", ImVec2(0.0f, 0.0f), false);
+    // ---- 横向节点流程画布：与节点图同一套交互（滚轮缩放 / 拖拽平移）----
+    // 每条 Action 画成一个节点盒，横向排布，左端口入、右端口出，贝塞尔连线串联成执行流。
+    // 坐标换算与节点图完全一致：screen = origin + (editor + pan) * zoom。
+    const ImVec2 canvas_min = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 canvas_max(canvas_min.x + avail.x, canvas_min.y + avail.y);
+    // 占满剩余区域的透明交互层：捕获滚轮/拖拽，避免点到下层面板。
+    ImGui::InvisibleButton("##action_canvas", avail, ImGuiButtonFlags_MouseButtonMiddle);
+    const bool canvas_hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float pad = 10.0f;
-    // 盒子尺寸：宽度收在 320px 内居中；标题栏固定高，本体按展开/收起伸缩。
-    const float box_w = std::min(avail_w - 40.0f, 320.0f);
-    const float box_x = (avail_w - box_w) * 0.5f;
-    const float title_h = ImGui::GetTextLineHeight() + 10.0f;
-    const float body_h_collapsed = ImGui::GetTextLineHeight() + 12.0f;
-    const float gap = 30.0f;   // 两盒之间留给贝塞尔连线的高度
+    dl->AddRectFilled(canvas_min, canvas_max,
+                      to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBg)));
+    const ImVec2 origin = canvas_min;
 
+    // 滚轮缩放：以鼠标所在点为锚点，缩放前后该点保持不动（与节点图一致）。
+    if (canvas_hovered && io.MouseWheel != 0.0f) {
+        const float old_zoom = zoom_;
+        zoom_ = std::clamp(zoom_ * (io.MouseWheel > 0.0f ? 1.1f : 1.0f / 1.1f), 0.4f, 2.0f);
+        const ImVec2 mouse_in(io.MousePos.x - origin.x, io.MousePos.y - origin.y);
+        pan_x_ += mouse_in.x / zoom_ - mouse_in.x / old_zoom;
+        pan_y_ += mouse_in.y / zoom_ - mouse_in.y / old_zoom;
+    }
     if (node->actions.empty()) {
-        ImGui::Dummy(ImVec2(0.0f, 24.0f));
-        ImGui::TextDisabled("这个节点还没有任何 Action。");
-        ImGui::SameLine();
-        ImGui::TextDisabled("在右侧「剧情编辑」面板为它添加指令。");
-        ImGui::EndChild();
+        dl->AddText(ImVec2(canvas_min.x + 20.0f, canvas_min.y + 20.0f),
+                    to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary)),
+                    "这个节点还没有任何 Action。在右侧「剧情编辑」面板为它添加指令。");
         return;
     }
 
-    // 先算每个盒子的屏幕矩形（展开态更高），再统一画连线（盒压在连线上）与盒子。
-    struct ActBox { ImVec2 mn, mx; ImVec2 in_port, out_port; };
-    std::vector<ActBox> boxes;
-    boxes.reserve(node->actions.size());
-    float cur_y = ImGui::GetCursorScreenPos().y + 8.0f;
-    for (std::size_t i = 0; i < node->actions.size(); ++i) {
-        const bool expanded = (action_view_expanded_ == static_cast<int>(i));
-        const float body_h = expanded ? body_h_collapsed
-                                            + ImGui::GetTextLineHeightWithSpacing() * 2.2f
-                                      : body_h_collapsed;
-        const float box_h = title_h + body_h;
-        const ImVec2 mn(ImGui::GetCursorScreenPos().x + box_x, cur_y);
-        const ImVec2 mx(mn.x + box_w, mn.y + box_h);
-        ActBox b;
-        b.mn = mn; b.mx = mx;
-        b.in_port = ImVec2(mn.x + box_w * 0.5f, mn.y);             // 入口：上边中点
-        b.out_port = ImVec2(mn.x + box_w * 0.5f, mx.y);            // 出口：下边中点
-        boxes.push_back(b);
-        cur_y = mx.y + gap;
+    // ---- 盒子布局：横向排布，蛇形换行（一行排满折到下一行，行内方向交替）----
+    // 只预存每条 Action 的【世界坐标】(ex, ey, h)；屏幕矩形由 act_box(i) 按实时 pan/zoom
+    // 换算（与节点图 node_rect 同套路），这样交互先更新 pan、绘制立刻用新值，无延迟。
+    constexpr float kActW = 200.0f;          // 盒宽（世界坐标，与 kNodeWidth 同量级）
+    constexpr float kActH = 64.0f;           // 盒高（收起）
+    constexpr float kActGapX = 70.0f;        // 盒间水平间距（留给贝塞尔连线）
+    constexpr float kActGapY = 40.0f;        // 行间垂直间距
+    const float per_row = std::max<std::size_t>(
+        1, static_cast<std::size_t>((avail.x / zoom_ - kActW) / (kActW + kActGapX)) + 1);
+
+    struct ActWorld { float ex, ey, h; };    // 世界坐标左上角 + 高度（展开态更高）
+    struct ActRect { ImVec2 mn, mx, in_port, out_port; };  // 屏幕矩形 + 左入/右出端口
+    std::vector<ActWorld> worlds;
+    worlds.reserve(node->actions.size());
+    {
+        std::size_t row = 0, col = 0;
+        for (std::size_t i = 0; i < node->actions.size(); ++i) {
+            const bool expanded = (action_view_expanded_ == static_cast<int>(i));
+            const float h = expanded ? kActH + 40.0f : kActH;
+            // 蛇形：偶数行从左到右，奇数行从右到左，避免长链折返时连线穿过盒子。
+            const std::size_t c = (row % 2 == 0) ? col : (per_row - 1 - col);
+            worlds.push_back({c * (kActW + kActGapX), row * (kActH + kActGapY), h});
+            ++col;
+            if (col >= per_row) { col = 0; ++row; }
+        }
+    }
+    // 世界坐标 -> 屏幕矩形（读取实时 pan/zoom，与节点图 node_rect 同套路）。
+    const auto act_box = [&](std::size_t i) -> ActRect {
+        const ActWorld& w = worlds[i];
+        const ImVec2 mn(origin.x + (w.ex + pan_x_) * zoom_, origin.y + (w.ey + pan_y_) * zoom_);
+        const ImVec2 mx(mn.x + kActW * zoom_, mn.y + w.h * zoom_);
+        const float cy = (mn.y + mx.y) * 0.5f;
+        return {mn, mx, ImVec2(mn.x, cy), ImVec2(mx.x, cy)};  // 入口左中 / 出口右中
+    };
+
+    // 滚轮缩放：以鼠标所在点为锚点，缩放前后该点保持不动（与节点图一致）。
+    if (canvas_hovered && io.MouseWheel != 0.0f) {
+        const float old_zoom = zoom_;
+        zoom_ = std::clamp(zoom_ * (io.MouseWheel > 0.0f ? 1.1f : 1.0f / 1.1f), 0.4f, 2.0f);
+        const ImVec2 mouse_in(io.MousePos.x - origin.x, io.MousePos.y - origin.y);
+        pan_x_ += mouse_in.x / zoom_ - mouse_in.x / old_zoom;
+        pan_y_ += mouse_in.y / zoom_ - mouse_in.y / old_zoom;
+    }
+    // 命中测试：鼠标是否落在某个盒子上（用当前 pan/zoom），返回下标，没有返回 -1。
+    const auto hit_box = [&](const ImVec2& m) -> int {
+        for (std::size_t i = 0; i < worlds.size(); ++i) {
+            const auto b = act_box(i);
+            if (m.x >= b.mn.x && m.x <= b.mx.x && m.y >= b.mn.y && m.y <= b.mx.y) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    // 拖拽平移：中键拖任意处，或左键拖空白处（左键点在盒子上是展开，不平移）。
+    if (canvas_hovered &&
+        (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
+         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hit_box(io.MousePos) < 0))) {
+        action_panning_ = true;
+        action_pan_anchor_x_ = io.MousePos.x;
+        action_pan_anchor_y_ = io.MousePos.y;
+        action_pan_start_x_ = pan_x_;
+        action_pan_start_y_ = pan_y_;
+    }
+    if (action_panning_ &&
+        (ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+         ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+        pan_x_ = action_pan_start_x_ + (io.MousePos.x - action_pan_anchor_x_) / zoom_;
+        pan_y_ = action_pan_start_y_ + (io.MousePos.y - action_pan_anchor_y_) / zoom_;
+    } else {
+        action_panning_ = false;
+    }
+    // 点击展开：左键刚松开、几乎没移动（非拖拽）、且落在盒子上。
+    if (canvas_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        const float dx = io.MousePos.x - action_pan_anchor_x_;
+        const float dy = io.MousePos.y - action_pan_anchor_y_;
+        const int hit = hit_box(io.MousePos);
+        if (dx * dx + dy * dy <= 25.0f && hit >= 0) {
+            action_view_expanded_ = (action_view_expanded_ == hit) ? -1 : hit;
+        }
     }
 
     const ImU32 text_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary));
@@ -284,17 +353,17 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     const ImU32 port_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextTertiary));
     const ImU32 link_col = to_imgui_color(theme.color(gal::ui::ThemeColor::LinkDefault));
 
-    // 连线：上盒出口 → 下盒入口（贝塞尔，出口在下、入口在上，控制点竖向撑开）。
-    for (std::size_t i = 0; i + 1 < boxes.size(); ++i) {
-        const ImVec2 p1 = boxes[i].out_port;
-        const ImVec2 p2 = boxes[i + 1].in_port;
-        const float dx = std::clamp((p2.y - p1.y) * 0.5f, 12.0f, gap);
-        dl->AddBezierCubic(p1, ImVec2(p1.x, p1.y + dx),
-                           ImVec2(p2.x, p2.y - dx), p2, link_col, 2.0f);
-        // 入口箭头。
-        const float a = 6.0f;
+    // 连线：相邻 Action「左盒出口 → 右盒入口」贝塞尔（蛇形换行时跨行也能连）。
+    const auto draw_link = [&](const ImVec2& p1, const ImVec2& p2) {
+        const float dx = std::clamp(std::fabs(p2.x - p1.x) * 0.5f, 20.0f * zoom_, 80.0f * zoom_);
+        dl->AddBezierCubic(p1, ImVec2(p1.x + dx, p1.y),
+                           ImVec2(p2.x - dx, p2.y), p2, link_col, 2.0f * zoom_);
+        const float a = 6.0f * zoom_;
         dl->AddTriangleFilled(p2, ImVec2(p2.x - a, p2.y - a * 0.6f),
-                              ImVec2(p2.x + a, p2.y - a * 0.6f), link_col);
+                              ImVec2(p2.x - a, p2.y + a * 0.6f), link_col);
+    };
+    for (std::size_t i = 0; i + 1 < worlds.size(); ++i) {
+        draw_link(act_box(i).out_port, act_box(i + 1).in_port);
     }
 
     // 盒子本体（先画连线，盒子覆盖其上）。
@@ -302,42 +371,41 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
         const gal::ir::Action& a = node->actions[i];
         const gal::ir::ActionMetaEntry& meta = gal::ir::action_meta(a.type);
         const bool expanded = (action_view_expanded_ == static_cast<int>(i));
-        const ActBox& b = boxes[i];
+        const auto b = act_box(i);
+        const float zoom = zoom_;
+        const float pad = 8.0f * zoom;
+        const float rounding = 8.0f * zoom;
+        const float title_h = (ImGui::GetTextLineHeight() + 10.0f) * zoom;
 
-        // 命中整盒：透明按钮，点一下切换展开态（PushID 用下标，避免同 ID 撞车）。
-        ImGui::SetCursorScreenPos(b.mn);
-        ImGui::PushID(static_cast<int>(i));
-        const bool clicked = ImGui::InvisibleButton("##actbox",
-                                                    ImVec2(box_w, b.mx.y - b.mn.y));
-        ImGui::PopID();
-
-        const float rounding = 8.0f;
         const ImU32 border = expanded
             ? to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary))
             : to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
-        // 本体底色 + 标题栏（节点图同款：标题栏用 BgRaised，圆角只在上两角）。
+        // 本体底色 + 标题栏（节点图同款：标题栏 BgRaised，圆角只在上两角）。
         dl->AddRectFilled(b.mn, b.mx,
                           to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBg)), rounding);
         dl->AddRectFilled(b.mn, ImVec2(b.mx.x, b.mn.y + title_h),
                           to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)),
                           rounding, ImDrawFlags_RoundTop);
-        dl->AddRect(b.mn, b.mx, border, rounding, 0, expanded ? 2.0f : 1.5f);
+        dl->AddRect(b.mn, b.mx, border, rounding, 0, expanded ? 2.5f * zoom : 1.5f * zoom);
         dl->AddLine(ImVec2(b.mn.x, b.mn.y + title_h),
                     ImVec2(b.mx.x, b.mn.y + title_h), border, 1.0f);
         // 左侧类型色竖条：一眼区分动作类型（背景/立绘/对白…），与 Inspector 圆点同色。
-        dl->AddRectFilled(b.mn, ImVec2(b.mn.x + 4.0f, b.mx.y),
+        dl->AddRectFilled(b.mn, ImVec2(b.mn.x + 4.0f * zoom, b.mx.y),
                           static_cast<ImU32>(0xFF000000u | static_cast<ImU32>(meta.color_hex)),
                           rounding, ImDrawFlags_RoundCornersLeft);
 
         // 标题栏：序号 + 类型中文标签。
         char head[64];
         std::snprintf(head, sizeof(head), "%zu. %s", i + 1, meta.label_zh);
-        const float fs = ImGui::GetFontSize();
-        dl->AddText(ImVec2(b.mn.x + pad, b.mn.y + (title_h - fs) * 0.5f), text_color, head);
+        const float fs = ImGui::GetFontSize() * zoom;
+        dl->AddText(ImGui::GetFont(), fs,
+                    ImVec2(b.mn.x + pad, b.mn.y + (title_h - fs) * 0.5f), text_color, head);
 
         // 本体：参数摘要（收起）；展开再补两行关键明细（只读，完整编辑走剧情编辑面板）。
-        const ImVec2 body0(b.mn.x + pad, b.mn.y + title_h + 6.0f);
-        dl->AddText(body0, text_secondary, action_summary(a).c_str());
+        const float body_fs = ImGui::GetFontSize() * zoom * 0.9f;
+        const ImVec2 body0(b.mn.x + pad, b.mn.y + title_h + 4.0f * zoom);
+        dl->AddText(ImGui::GetFont(), body_fs, body0, text_secondary,
+                    action_summary(a).c_str());
         if (expanded) {
             std::string d1, d2;
             switch (a.type) {
@@ -360,37 +428,32 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
                     d2 = "真→" + a.true_node + "  假→" + a.false_node; break;
                 case gal::ir::ActionType::Wait:
                     d1 = "时长: " + std::to_string(static_cast<int>(a.duration_ms)) + " ms"; break;
-                case gal::ir::ActionType::Choice: {
+                case gal::ir::ActionType::Choice:
                     d1 = "选项:";
                     for (const auto& c : a.choices) d1 += " " + c.text;
                     break;
-                }
                 default: break;
             }
-            const float lh = ImGui::GetTextLineHeightWithSpacing();
-            const ImVec2 dpos(b.mn.x + pad, body0.y + ImGui::GetTextLineHeight() + 4.0f);
-            if (!d1.empty()) dl->AddText(dpos, text_secondary, d1.c_str());
-            if (!d2.empty()) dl->AddText(ImVec2(dpos.x, dpos.y + lh), text_secondary, d2.c_str());
+            const float lh = ImGui::GetTextLineHeightWithSpacing() * zoom;
+            const ImVec2 dpos(b.mn.x + pad, body0.y + body_fs + 4.0f * zoom);
+            if (!d1.empty()) dl->AddText(ImGui::GetFont(), body_fs, dpos, text_secondary,
+                                         d1.c_str());
+            if (!d2.empty()) dl->AddText(ImGui::GetFont(), body_fs,
+                                         ImVec2(dpos.x, dpos.y + lh), text_secondary, d2.c_str());
         }
 
-        // 端口圆点：入口（上）实心小、出口（下）实心，强调数据流向。
-        dl->AddCircleFilled(b.in_port, 5.0f,
+        // 端口圆点：入口（左）/ 出口（右），实心 + 描边，强调数据流向。
+        dl->AddCircleFilled(b.in_port, 5.0f * zoom,
                             to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)));
-        dl->AddCircle(b.in_port, 5.0f, port_color, 0, 1.5f);
-        dl->AddCircleFilled(b.out_port, 5.0f,
+        dl->AddCircle(b.in_port, 5.0f * zoom, port_color, 0, 1.5f);
+        dl->AddCircleFilled(b.out_port, 5.0f * zoom,
                             to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)));
-        dl->AddCircle(b.out_port, 5.0f, port_color, 0, 1.5f);
-
-        if (clicked) {
-            // 点同一盒收起；点别的盒展开它。
-            action_view_expanded_ = expanded ? -1 : static_cast<int>(i);
-        }
+        dl->AddCircle(b.out_port, 5.0f * zoom, port_color, 0, 1.5f);
     }
-    // 让最后一个盒子下方留白，便于滚动到底。
-    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, cur_y));
-    ImGui::Dummy(ImVec2(box_w, 8.0f));
-    ImGui::EndChild();
 }
+
+// Action 视图：鼠标是否点在某个 Action 盒子上（用于区分「点盒子展开」和「拖空白平移」）。
+// 命中测试需要盒子矩形，已在 draw_action_view 内用 act_box() 内联完成，故这里不再单独实现。
 
 void NodeGraphPanel::add_node_at_view_center(core::AppContext& context, gal::ir::ActionType type) {
     gal::ir::Scene* scene = current_scene(context);
