@@ -385,11 +385,19 @@ void add_vignette_overlay(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
     // clip 到舞台矩形，避免圆盘溢出到信箱区/窗口其它区域。
     dl->PushClipRect(p_min, p_max, true);
 
+    // ★ 修复暗角把画面冲淡成青色椭圆的 bug：暗角用 PrimWriteVtx 且所有顶点 uv=(0,0)，
+    //   但此时绑定的纹理是上一个 AddImage 留下的【背景图】。暗角三角片会采样背景图 (0,0)
+    //   那一个 texel，把那个颜色铺满整个径向渐变 -> 整幅被染成该 texel 的颜色（教室图左上
+    //   是冷色窗光 -> 青色椭圆），把背景/立绘全冲淡成线条。
+    //   修复：绘制暗角图元前切到【字体图集】纹理——它的 (0,0) 是 ImGui 保留的白像素，
+    //   白 * 顶点色(黑+alpha) = 纯暗角渐变，不再采样背景图。绘制完 PopTextureID 恢复。
+    dl->PushTextureID(ImGui::GetIO().Fonts->TexID);
+
     const int vtx_count = 1 + kVignetteRings * kVignetteSegs;
     const int idx_count = kVignetteSegs * 3 + (kVignetteRings - 1) * kVignetteSegs * 6;
     dl->PrimReserve(idx_count, vtx_count);
 
-    const ImVec2 uv(0.0f, 0.0f);
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();  // ★ 白像素 UV（本版 ImGui 不在 0,0）
     dl->PrimWriteVtx(ImVec2(cx, cy), uv, IM_COL32(0, 0, 0, 0)); // 中心不压暗
     for (int r = 1; r <= kVignetteRings; ++r) {
         const float fr = float(r) / float(kVignetteRings);   // 半径比例 0..1
@@ -424,6 +432,7 @@ void add_vignette_overlay(ImDrawList* dl, ImVec2 p_min, ImVec2 p_max,
             dl->PrimWriteIdx(a0); dl->PrimWriteIdx(b1); dl->PrimWriteIdx(a1);
         }
     }
+    dl->PopTextureID();  // 恢复暗角前的纹理绑定
     dl->PopClipRect();
 }
 
@@ -1300,6 +1309,21 @@ void RuntimeStage::draw() {
             }
         }
     }
+    // ★ 修复背景图不显示的严重 bug：此前背景图片只在「转场期间」(0.8s 工作纹理) 和
+    //   「开模糊/景深时」(工作纹理) 两条路径被绘制；默认稳态（无转场、模糊/景深关闭）下
+    //   background_is_real 保持 false，只画占位渐变 —— 真实的背景图片根本没有任何绘制路径！
+    //   GAL_DEBUG_BGONLY=1 只画背景时输出的是纯蓝渐变占位（非教室图），坐实了这点。
+    //   现补上普通背景绘制路径：有背景资源且纹理有效时，直接 AddImage 画真实背景贴图
+    //   （与转场/模糊路径同样的 UV 翻转 + grade tint），仅当纹理无效才回退占位渐变。
+    if (!background_is_real && state_ && !state_->background_resource.empty() && texture_lookup_) {
+        const StageTexture bg_tex = texture_lookup_(state_->background_resource);
+        if (bg_tex.valid() && bg_tex.gl_texture != 0) {
+            const ImTextureID tid = static_cast<ImTextureID>(bg_tex.gl_texture);
+            dl->AddImage(tid, p_min, p_max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
+                         grade_image_tint(filter_));
+            background_is_real = true;
+        }
+    }
     if (!background_is_real) {
         if (state_ && !state_->background_resource.empty()) {
             const ImU32* tint = find_tint(state_->background_resource);
@@ -1313,6 +1337,14 @@ void RuntimeStage::draw() {
         } else {
             dl->AddRectFilled(p_min, p_max, grade_color(IM_COL32(38, 40, 46, 255), filter_));
         }
+    }
+
+    // ★ 诊断开关（临时）：GAL_DEBUG_BGONLY=1 时画完背景立即返回，跳过立绘/暗角/对白框，
+    //   单独验证背景纹理渲染是否正确（隔离「背景本身画坏」还是「后续叠加画坏」）。
+    //   仅诊断用，不影响正常路径；定位完成后可移除。
+    if (const char* dbg = std::getenv("GAL_DEBUG_BGONLY");
+        dbg != nullptr && dbg[0] != '\0' && std::strcmp(dbg, "0") != 0) {
+        return;
     }
 
     // 暗角：顶部透明 -> 底部压暗，营造景深。
@@ -1378,7 +1410,14 @@ void RuntimeStage::draw() {
         };
 
         int index = 0;
+        // ★ 诊断开关（临时）：GAL_DEBUG_NOSPRITES=1 时跳过立绘绘制，隔离「网格叠加来自立绘」
+        //   还是「来自背景/暗角/对白框」。仅诊断用，定位完成后可移除。
+        const bool debug_nosprites = [] {
+            const char* e = std::getenv("GAL_DEBUG_NOSPRITES");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
         for (const auto& entry : sprite_visuals_) {
+            if (debug_nosprites) break;
             const std::string& slot = entry.first;
             const SpriteVisual& v = entry.second;
             if (v.alpha <= 0.0f && v.prev_alpha <= 0.0f) {
@@ -1418,7 +1457,11 @@ void RuntimeStage::draw() {
     // 对白文字（对白在其后绘制）。放在 hud_hidden_ 早退之前 -> 界面隐藏时暗角仍在。
     // 确定性：强度/内外圈由 filter_ 注入，环/段数固定，不含随机或跨帧累积。
     // -----------------------------------------------------------------------
-    add_vignette_overlay(dl, p_min, p_max, filter_);
+    // ★ 诊断开关（临时）：GAL_DEBUG_NOVIGNETTE=1 跳过暗角，隔离「暗椭圆+网格是否来自暗角」。
+    if (const char* nv = std::getenv("GAL_DEBUG_NOVIGNETTE");
+        nv == nullptr || nv[0] == '\0' || std::strcmp(nv, "0") == 0) {
+        add_vignette_overlay(dl, p_min, p_max, filter_);
+    }
 
     // 「隐藏」把对话框/姓名/文字/选项/功能栏一起藏起来，只留画面，
     // 点击任意处恢复（见 click_hud / handle_click 的前置判断）。

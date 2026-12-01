@@ -222,7 +222,9 @@ if(GAL_BUILD_APP)
         ${GAL_RUNTIME_SOURCES}
     )
     # stb_image.h / dr_mp3.h 单头文件解码库
-    target_include_directories(gal_editor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_include_directories(gal_editor PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_SOURCE_DIR}/poc/common)  # min_png.h：编辑器截图冒烟存 PNG 用（header-only 零依赖）
     target_link_libraries(gal_editor PRIVATE gal_core gal_imgui sdl3)
     if(WIN32)
         # opengl32: GL 渲染；ole32: 导出向导用 ShellExecuteExW 打开产物目录（需 COM）

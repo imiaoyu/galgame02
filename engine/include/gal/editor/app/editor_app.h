@@ -33,6 +33,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -171,6 +172,22 @@ private:
     game::RuntimeStage stage_;
     game::ResourceManager resources_;
     game::TextureManager textures_;
+    // 资源加载失败只警告一次的集合（stage 纹理回调每帧触发，避免刷屏）。与播放器一致。
+    std::set<std::string> warned_missing_;
+
+    // -- 截图冒烟（验证/CI 用，不设环境变量时全为空/false，行为不变）：
+    // GAL_EDITOR_AUTORUN=1 启动即自动进游戏态（免点 F5）；GAL_EDITOR_SHOT=path 在演出
+    // 时钟推进到 GAL_EDITOR_WARMUP 秒后抓一帧存 PNG 并退出。用于端到端确认编辑器预览
+    // 渲染（背景/立绘是否正常），与播放器 --screenshot 同一套 post_render_hook 机制。
+    std::string screenshot_path_;
+    bool screenshot_done_ = false;
+    float screenshot_warmup_ = 0.0f;
+    float editor_time_ = 0.0f;          // 编辑器演出时钟（进游戏态后累加），供截图预热门控
+    bool autorun_pending_ = false;      // GAL_EDITOR_AUTORUN=1：初始化完成即自动进游戏态
+
+    // 由 SdlImguiHost 的 post_render_hook 在「帧已画到 back buffer、swap 之前」调用：
+    // 读 GL framebuffer（下→上，翻转行序）→ min_png 编码落盘。成功后置 screenshot_done_。
+    void capture_frame_png();
     game::AudioBus audio_;
     game::SaveSystem saves_;
     game::GameSettings settings_;

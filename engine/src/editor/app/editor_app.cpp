@@ -20,6 +20,7 @@
 #include "gal/util/action_meta.h"
 #include "gal/util/color_util.h"
 #include "gal/util/path_util.h"
+#include "min_png.h"                 // png::write_png：编辑器截图冒烟把 GL framebuffer 存 PNG
 #include "gal/util/string_util.h"
 
 #include "imgui.h"
@@ -1708,9 +1709,23 @@ bool EditorApp::initialize(const std::string& title) {
     // 解码失败返回 invalid，RuntimeStage 自动回退占位色块。
     stage_.set_texture_lookup([this](const std::string& resource_id) -> game::StageTexture {
         const std::string path = resources_.resolve(resource_id);
-        if (path.empty()) return {};
+        if (path.empty()) {
+            // 与播放器一致：资源 id 无从解析时警告一次，避免预览退化成占位却无任何线索。
+            if (warned_missing_.insert(resource_id).second) {
+                SDL_Log("[资源缺失] id=\"%s\" 不在工程资源表且不像路径，无从加载（将显示占位图形）",
+                        resource_id.c_str());
+            }
+            return {};
+        }
         const game::TextureInfo* info = textures_.load(path);
-        if (info == nullptr || !info->valid()) return {};
+        if (info == nullptr || !info->valid()) {
+            // 路径解析成功但文件加载失败（最常见：图片没打进 assets/）。打印完整路径定位。
+            if (warned_missing_.insert(resource_id).second) {
+                SDL_Log("[资源缺失] id=\"%s\" 路径=\"%s\" 加载失败（文件不存在？将显示占位图形）",
+                        resource_id.c_str(), path.c_str());
+            }
+            return {};
+        }
         return game::StageTexture{info->gl_texture, info->width, info->height};
     });
 
@@ -1809,6 +1824,25 @@ bool EditorApp::initialize(const std::string& title) {
     apply_settings();
     // 启动即按存档里的窗口设置开窗：全屏 / 上次分辨率在重启后仍然生效。
     gal::game::apply_window_mode(host_.window(), settings_, /*recenter=*/true);
+
+    // ★ 截图冒烟（验证/CI 用，不设环境变量时完全不执行，行为不变）：
+    //   GAL_EDITOR_AUTORUN=1  -> 初始化完成即自动进游戏态（免手点 F5，沙箱无鼠标也能测）。
+    //   GAL_EDITOR_SHOT=path  -> 进游戏态后把一帧存 PNG 即退出（端到端确认预览渲染）。
+    //   GAL_EDITOR_WARMUP=sec -> 演出时钟推进到该秒数再抓（默认 0=进游戏态首帧），让雪/雨铺开。
+    //   捕获走 SdlImguiHost 的 post_render_hook（帧已画到 back buffer、swap 之前，读 framebuffer
+    //   的唯一正确时机），与播放器 --screenshot 同一套机制。
+    if (const char* shot = std::getenv("GAL_EDITOR_SHOT"); shot != nullptr && shot[0] != '\0') {
+        screenshot_path_ = shot;
+        screenshot_done_ = false;
+        if (const char* warm = std::getenv("GAL_EDITOR_WARMUP"); warm != nullptr && warm[0] != '\0') {
+            screenshot_warmup_ = static_cast<float>(std::atof(warm));
+        }
+        host_.set_post_render_hook([this] { capture_frame_png(); });
+    }
+    if (const char* autorun = std::getenv("GAL_EDITOR_AUTORUN"); autorun != nullptr
+        && autorun[0] != '\0' && std::strcmp(autorun, "0") != 0) {
+        autorun_pending_ = true;  // run() 首帧进游戏态（此时面板/资源根已就绪）
+    }
     load_read_marks();
     return true;
 }
@@ -1882,7 +1916,42 @@ void EditorApp::exit_game() {
     status_message_ = "已返回编辑器";
 }
 
+// 截图冒烟捕获：由 post_render_hook 在「帧已画到 back buffer、swap 之前」调用。
+// 读 GL 默认 framebuffer（此刻是本帧完整画面：背景+立绘+雪/雨+滤镜+UI），翻转行序后
+// 编码 PNG 落盘。预热门控：演出时钟 editor_time_ 未推进到 screenshot_warmup_ 时不落盘，
+// 让雪/雨先铺满（粒子 start_delay 错开出生），再抓「全面铺开」的观感帧。与播放器一致。
+void EditorApp::capture_frame_png() {
+    if (screenshot_path_.empty() || screenshot_done_) return;
+    if (editor_time_ < screenshot_warmup_) return;
+
+    GLint viewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    const int w = viewport[2], h = viewport[3];
+    if (w <= 0 || h <= 0) return;
+
+    // GL_PACK_ALIGNMENT 默认 4；RGBA 每行 w*4 字节恒为 4 的倍数，无需改对齐。
+    std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+
+    // 翻转行序：GL 第 0 行是屏幕最底 -> PNG 第 0 行应是屏幕最顶。
+    std::vector<std::uint8_t> flipped(px.size());
+    const std::size_t row = static_cast<std::size_t>(w) * 4;
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(flipped.data() + static_cast<std::size_t>(y) * row,
+                    px.data() + static_cast<std::size_t>(h - 1 - y) * row, row);
+    }
+
+    if (png::write_png(screenshot_path_, w, h, flipped)) {
+        screenshot_done_ = true;
+        SDL_Log("[编辑器截图] 已保存 %s (%dx%d)", screenshot_path_.c_str(), w, h);
+    } else {
+        SDL_Log("[编辑器截图] 写 PNG 失败: %s", screenshot_path_.c_str());
+    }
+}
+
 void EditorApp::update_game(float dt) {
+    // 演出确定性时钟：进游戏态后累加，供截图预热门控（GAL_EDITOR_WARMUP）。暂停/菜单即停。
+    editor_time_ += std::min(dt, 0.1f);
     if (runner_ == nullptr) return;
     // 与播放器一致：覆盖层打开时冻结演出，避免自动播放继续推进。
     if (save_overlay_ || backlog_overlay_ || settings_overlay_ || record_overlay_) return;
@@ -2026,6 +2095,12 @@ bool EditorApp::load_game(int slot) {
 void EditorApp::run() {
     if (!host_.ready()) return;
 
+    // ★ 截图冒烟：GAL_EDITOR_AUTORUN=1 时进游戏态（面板/资源根已就绪），免手点 F5。
+    if (autorun_pending_) {
+        autorun_pending_ = false;
+        enter_game();
+    }
+
     bool running = true;
     SDL_Event event;
     while (running) {
@@ -2153,6 +2228,10 @@ void EditorApp::run() {
         }
 
         host_.end_frame(context_.theme.color(gal::ui::ThemeColor::BgApp));
+
+        // ★ 截图冒烟：本帧已在 post_render_hook 落盘（capture_frame_png），退出主循环，
+        //   不进交互——供沙箱/CI 端到端确认编辑器预览渲染（背景/立绘是否正常）。
+        if (screenshot_done_) break;
     }
 }
 

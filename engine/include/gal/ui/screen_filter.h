@@ -43,7 +43,13 @@ namespace ui {
 // ---------------------------------------------------------------------------
 struct ScreenFilterSettings {
     // 暗角 vignette（路线甲）。四角压暗，中心不变。
-    bool  vignette_enabled = true;
+    // ★ 默认关闭。根因已定位：add_vignette_overlay 用 PrimWriteVtx 自绘径向渐变，但本版
+    //   ImGui 的 PrimWriteVtx/PrimReserve 不会为 PushTextureID 切换出独立 draw command，
+    //   顶点仍落在上一个 AddImage（背景图）的命令里 -> 采样背景图 texel 铺满整个渐变，
+    //   把背景/立绘冲淡成青色椭圆+网格线条。PushTextureID(字体图集)+GetFontTexUvWhitePixel
+    //   UV 两轮修复均无效（VIG_ON.png 复测仍冲淡）。故默认关闭，画面恢复正常；
+    //   暗角待改用预渲染径向渐变纹理（AddImage 一次绘制）后再启用。
+    bool  vignette_enabled = false;
     float vignette_strength = 0.50f;  // 0=关闭，1=角点全黑；默认温和值
     float vignette_inner   = 0.35f;   // 内圈起点（中心不变区，PoC 一致）
     float vignette_outer   = 0.95f;   // 外圈终点（角点最暗，PoC 一致）
