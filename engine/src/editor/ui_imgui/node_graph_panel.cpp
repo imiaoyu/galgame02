@@ -41,6 +41,22 @@ ImU32 to_imgui_color(std::uint32_t rgba) {
     return gal::util::theme_to_imcol32(rgba);
 }
 
+// 把 ActionMeta 的类型色（0xRRGGBB）按 ratio 混入主题背景色 rgba（0xRRGGBBAA），
+// 得到一个「带类型色倾向、但仍与背景协调」的节点底色。ratio=0 全背景，1 全类型色。
+// Action 视图用它把节点本体染成类型色，替代原先的左侧色条。
+ImU32 blend_type_color(int type_hex, std::uint32_t bg_rgba, float ratio) {
+    const int tr = (type_hex >> 16) & 0xFF;
+    const int tg = (type_hex >> 8) & 0xFF;
+    const int tb = type_hex & 0xFF;
+    const int br = static_cast<int>((bg_rgba >> 24) & 0xFFu);
+    const int bg = static_cast<int>((bg_rgba >> 16) & 0xFFu);
+    const int bb = static_cast<int>((bg_rgba >> 8) & 0xFFu);
+    const auto mix = [ratio](int a, int b) {
+        return static_cast<int>(a + (b - a) * ratio);
+    };
+    return gal::util::rgb_to_imcol32(mix(br, tr), mix(bg, tg), mix(bb, tb), 255);
+}
+
 // 把一条 Action 转成一行参数摘要（Action 视图卡片副标题用）。按类型取最有辨识度的字段，
 // 长文本截断，避免卡片被一句对白撑爆。纯展示，不改 IR。
 std::string action_summary(const gal::ir::Action& a) {
@@ -277,18 +293,41 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     const float per_row = std::max<std::size_t>(
         1, static_cast<std::size_t>((avail.x / zoom_ - kActW) / (kActW + kActGapX)) + 1);
 
-    struct ActWorld { float ex, ey, h; };    // 世界坐标左上角 + 高度（展开态更高）
-    struct ActRect { ImVec2 mn, mx, in_port, out_port; };  // 屏幕矩形 + 左入/右出端口
+    // 某条 Action 有几个分支出口（跳转 1 / 条件真假 2 / 选项 N），用于在盒子下方预留标签空间。
+    const auto branch_count = [](const gal::ir::Action& a) -> int {
+        switch (a.type) {
+            case gal::ir::ActionType::Jump: return a.target_node.empty() ? 0 : 1;
+            case gal::ir::ActionType::Condition: {
+                int n = 0;
+                if (!a.true_node.empty()) ++n;
+                if (!a.false_node.empty()) ++n;
+                return n;
+            }
+            case gal::ir::ActionType::Choice: return static_cast<int>(a.choices.size());
+            default: return 0;
+        }
+    };
+    constexpr float kBranchChipH = 18.0f;    // 每个分支标签占的高度（世界坐标）
+    struct ActWorld {
+        float ex, ey;
+        float h;        // 盒子内容高（不含分支标签）
+        float h_total;  // 内容高 + 分支标签高（用于行距布局，避免分支标签压到下一行）
+    };
+    struct ActRect { ImVec2 mn, mx, in_port, out_port; };  // 屏幕矩形（仅内容区）+ 左入/右出端口
     std::vector<ActWorld> worlds;
     worlds.reserve(node->actions.size());
     {
         std::size_t row = 0, col = 0;
         for (std::size_t i = 0; i < node->actions.size(); ++i) {
             const bool expanded = (action_view_expanded_ == static_cast<int>(i));
-            const float h = expanded ? kActH + 40.0f : kActH;
+            const float content_h = expanded ? kActH + 40.0f : kActH;
+            const float branch_extra =
+                static_cast<float>(branch_count(node->actions[i])) * kBranchChipH;
             // 蛇形：偶数行从左到右，奇数行从右到左，避免长链折返时连线穿过盒子。
             const std::size_t c = (row % 2 == 0) ? col : (per_row - 1 - col);
-            worlds.push_back({c * (kActW + kActGapX), row * (kActH + kActGapY), h});
+            const float ex = c * (kActW + kActGapX);
+            const float ey = row * (kActH + kActGapY);
+            worlds.push_back({ex, ey, content_h, content_h + branch_extra});
             ++col;
             if (col >= per_row) { col = 0; ++row; }
         }
@@ -354,16 +393,28 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
     const ImU32 link_col = to_imgui_color(theme.color(gal::ui::ThemeColor::LinkDefault));
 
     // 连线：相邻 Action「左盒出口 → 右盒入口」贝塞尔（蛇形换行时跨行也能连）。
-    const auto draw_link = [&](const ImVec2& p1, const ImVec2& p2) {
+    // 连线颜色体现分支语义：跳转=灰、选项=蓝、条件=绿（真分支色），其余用默认连线色——
+    // 与节点图 link_color 同一套口径，让作者一眼看出这一步之后是顺序执行还是分支跳转。
+    const auto link_color_for = [&](const gal::ir::Action& a) -> ImU32 {
+        switch (a.type) {
+            case gal::ir::ActionType::Jump:     return link_color(theme, gal::ir::NodeRefKind::Jump);
+            case gal::ir::ActionType::Choice:   return link_color(theme, gal::ir::NodeRefKind::Choice);
+            case gal::ir::ActionType::Condition:return link_color(theme, gal::ir::NodeRefKind::BranchTrue);
+            default:                            return link_col;
+        }
+    };
+    const auto draw_link = [&](const ImVec2& p1, const ImVec2& p2, ImU32 col) {
         const float dx = std::clamp(std::fabs(p2.x - p1.x) * 0.5f, 20.0f * zoom_, 80.0f * zoom_);
         dl->AddBezierCubic(p1, ImVec2(p1.x + dx, p1.y),
-                           ImVec2(p2.x - dx, p2.y), p2, link_col, 2.0f * zoom_);
+                           ImVec2(p2.x - dx, p2.y), p2, col, 2.0f * zoom_);
         const float a = 6.0f * zoom_;
         dl->AddTriangleFilled(p2, ImVec2(p2.x - a, p2.y - a * 0.6f),
-                              ImVec2(p2.x - a, p2.y + a * 0.6f), link_col);
+                              ImVec2(p2.x - a, p2.y + a * 0.6f), col);
     };
     for (std::size_t i = 0; i + 1 < worlds.size(); ++i) {
-        draw_link(act_box(i).out_port, act_box(i + 1).in_port);
+        // 连线颜色取「源 Action」的分支语义：跳转/选项/条件各用其分支色，其余默认。
+        draw_link(act_box(i).out_port, act_box(i + 1).in_port,
+                  link_color_for(node->actions[i]));
     }
 
     // 盒子本体（先画连线，盒子覆盖其上）。
@@ -380,19 +431,18 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
         const ImU32 border = expanded
             ? to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary))
             : to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBorder));
-        // 本体底色 + 标题栏（节点图同款：标题栏 BgRaised，圆角只在上两角）。
-        dl->AddRectFilled(b.mn, b.mx,
-                          to_imgui_color(theme.color(gal::ui::ThemeColor::NodeBg)), rounding);
+        // 本体底色：把 Action 类型色混入 NodeBg（取代原左侧色条），一眼区分动作类型。
+        // 标题栏用更高比例的类型色（更饱和），本体用较低比例（保证摘要文字可读）。
+        const ImU32 body_bg = blend_type_color(meta.color_hex,
+            theme.color(gal::ui::ThemeColor::NodeBg), 0.22f);
+        const ImU32 title_bg = blend_type_color(meta.color_hex,
+            theme.color(gal::ui::ThemeColor::BgRaised), 0.40f);
+        dl->AddRectFilled(b.mn, b.mx, body_bg, rounding);
         dl->AddRectFilled(b.mn, ImVec2(b.mx.x, b.mn.y + title_h),
-                          to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)),
-                          rounding, ImDrawFlags_RoundTop);
+                          title_bg, rounding, ImDrawFlags_RoundTop);
         dl->AddRect(b.mn, b.mx, border, rounding, 0, expanded ? 2.5f * zoom : 1.5f * zoom);
         dl->AddLine(ImVec2(b.mn.x, b.mn.y + title_h),
                     ImVec2(b.mx.x, b.mn.y + title_h), border, 1.0f);
-        // 左侧类型色竖条：一眼区分动作类型（背景/立绘/对白…），与 Inspector 圆点同色。
-        dl->AddRectFilled(b.mn, ImVec2(b.mn.x + 4.0f * zoom, b.mx.y),
-                          static_cast<ImU32>(0xFF000000u | static_cast<ImU32>(meta.color_hex)),
-                          rounding, ImDrawFlags_RoundCornersLeft);
 
         // 标题栏：序号 + 类型中文标签。
         char head[64];
@@ -449,6 +499,54 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
         dl->AddCircleFilled(b.out_port, 5.0f * zoom,
                             to_imgui_color(theme.color(gal::ui::ThemeColor::BgRaised)));
         dl->AddCircle(b.out_port, 5.0f * zoom, port_color, 0, 1.5f);
+
+        // ---- 分支标签：跳转/选项/条件把去向画成彩色小标签，悬挂在盒子下方 ----
+        // 配色与节点图 link_color 同口径（跳转灰 / 真绿 / 假红 / 选项蓝），让「这一步之后
+        // 分几支、各去哪个节点」一眼可见。标签占盒子下方预留的分支空间，不压到下一行。
+        const float chip_h = kBranchChipH * zoom;
+        const float chip_fs = ImGui::GetFontSize() * zoom * 0.85f;
+        float chip_y = b.mx.y + 3.0f * zoom;
+        const float chip_x = b.mn.x + pad;
+        const auto draw_branch_chip = [&](ImU32 col, const std::string& text) {
+            const ImVec2 cmin(chip_x, chip_y);
+            const ImVec2 cmax(chip_x + kActW * zoom - pad, chip_y + chip_h);
+            dl->AddRectFilled(cmin, cmax, to_imgui_color(
+                theme.color(gal::ui::ThemeColor::BgRaised)), 4.0f * zoom);
+            // 左侧分支色小竖条 + 文字，颜色即分支语义。
+            dl->AddRectFilled(cmin, ImVec2(cmin.x + 3.0f * zoom, cmax.y), col, 4.0f * zoom,
+                              ImDrawFlags_RoundCornersLeft);
+            dl->AddText(ImGui::GetFont(), chip_fs,
+                        ImVec2(cmin.x + 8.0f * zoom, chip_y + (chip_h - chip_fs) * 0.5f),
+                        text_secondary, text.c_str());
+            chip_y += chip_h;
+        };
+        switch (a.type) {
+            case gal::ir::ActionType::Jump:
+                if (!a.target_node.empty()) {
+                    draw_branch_chip(link_color(theme, gal::ir::NodeRefKind::Jump),
+                                     "→ " + a.target_node);
+                }
+                break;
+            case gal::ir::ActionType::Condition:
+                if (!a.true_node.empty()) {
+                    draw_branch_chip(link_color(theme, gal::ir::NodeRefKind::BranchTrue),
+                                     "真 → " + a.true_node);
+                }
+                if (!a.false_node.empty()) {
+                    draw_branch_chip(link_color(theme, gal::ir::NodeRefKind::BranchFalse),
+                                     "假 → " + a.false_node);
+                }
+                break;
+            case gal::ir::ActionType::Choice:
+                for (std::size_t c = 0; c < a.choices.size(); ++c) {
+                    const std::string& t = a.choices[c].target_node;
+                    draw_branch_chip(link_color(theme, gal::ir::NodeRefKind::Choice),
+                                     "选项" + std::to_string(c + 1) + " → " +
+                                         (t.empty() ? std::string("(未连)") : t));
+                }
+                break;
+            default: break;
+        }
     }
 }
 
