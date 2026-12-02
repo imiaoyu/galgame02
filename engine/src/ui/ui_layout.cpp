@@ -2004,15 +2004,21 @@ PixelRect hud_button_rect(const UiElement& bar, float stage_w, float stage_h, in
     if (index < 0 || count <= 0 || index >= count) return PixelRect{};
     const PixelRect area = resolve_rect(bar, stage_w, stage_h);
     const float pad = stage_scale(bar.style.padding_x, stage_h);
-    // 横向用 padding_x 均分；纵向固定按高度 8% 留白。
+    // 底部安全边距：HUD 栏默认贴舞台底缘（rect y=1.0），按钮与胶囊底板会顶到屏幕最底边，
+    // 窄屏/刘海/非 16:9 窗口下容易被系统手势条或屏幕边缘吃掉。这里让整组内容相对
+    // 栏底边上收一个固定安全边距（720p 基准 6px），绘制/命中/设计器预览共用这一份几何，
+    // 三端一致。取 min(6px, 栏高*0.08) 防止栏被作者调得极矮时边距吃掉全部高度。
+    const float bottom_safe = std::min(stage_scale(6.0f, stage_h), area.h * 0.08f);
+    // 横向用 padding_x 均分；纵向固定按高度 8% 留白，再上收底部安全边距。
     // 之前纵向也减 padding_x，作者把内边距调到 40 时按钮会变成 1px 高的可点条并掉出胶囊。
     const float usable = std::max(area.w - pad * 2.0f, 0.0f);
     const float step = usable / static_cast<float>(count);
+    const float inner_h = std::max(area.h - bottom_safe, 0.0f);
     PixelRect out;
     out.x = area.x + pad + step * static_cast<float>(index);
-    out.y = area.y + area.h * 0.08f;
+    out.y = area.y + inner_h * 0.08f;
     out.w = step;
-    out.h = std::max(area.h * 0.84f, 1.0f);
+    out.h = std::max(inner_h * 0.84f, 1.0f);
     return out;
 }
 

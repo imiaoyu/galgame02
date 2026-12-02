@@ -492,6 +492,16 @@ const char* rail_button_label(int index); // 越界返回空串
 // 画成禁用态。放常量而不是各自写 4，改顺序时两处不会错位。
 inline constexpr int kHudBackButtonIndex = 4;
 
+// 运行时功能栏是否隐藏某个动作的按钮。
+// 「返回」(Back) 依赖历史回退栈，而引擎目前没有回退能力——它只会画成禁用态占一格，
+// 玩家点了没反应，看起来像坏掉的按钮。因此在运行时直接不画它、不占等分格
+// （其余按钮重新均分整条栏），而不是画一个灰的空位。
+// 设计器「界面设计」预览仍显示它（作者需要看到完整可配置集合，才能决定开/关/排序），
+// 故此规则只用于运行时绘制与命中，不进数据层（hud_buttons 数据与 JSON 保持 12 项不变）。
+inline bool hud_button_runtime_hidden(HudButtonAction action) {
+    return action == HudButtonAction::Back;
+}
+
 // 推进提示三角的尺寸（像素）：运行时与设计器共用。
 // 取 min(h, w*0.5)，让作者调宽高都能看到变化，同时不超过元素自身高度。
 float advance_tip_size(const UiElement& element, float stage_w, float stage_h);

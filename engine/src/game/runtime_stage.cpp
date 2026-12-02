@@ -2153,18 +2153,32 @@ void RuntimeStage::draw() {
         // 未配置时 hud_button_count(layout) 回退内置默认 12 项。
         const int count = gal::ui::hud_button_count(layout);
 
-        // 命中框与绘制矩形同源：先按 hud_hit_rects 一次性算出所有按钮矩形（含占位/禁用），
-        // 命中列表再过滤掉 None / Back。命中不再依赖"这一帧画到了哪个按钮"的副作用累积。
-        const std::vector<gal::ui::PixelRect> hit_rects =
-            gal::ui::hud_hit_rects(bar, stage_w, stage_h, count);
-
+        // 运行时隐藏「返回」（引擎无历史回退，画出来只是个点了没反应的灰格）：
+        // 先扫描出运行时真正要画的按钮下标，再让这些按钮重新均分整条栏（不给 Back
+        // 留空格）。skip 集合与等分 count（draw_count）必须一致，否则矩形会错位。
+        // 设计器「界面设计」预览不走这里（仍显示完整 12 项，供作者配置）。
+        int draw_indices[gal::ui::hud_button_count()];
+        int draw_count = 0;
         for (int i = 0; i < count; ++i) {
+            if (gal::ui::hud_button_runtime_hidden(gal::ui::hud_button_action(layout, i)))
+                continue;
+            draw_indices[draw_count++] = i;
+        }
+
+        // 命中框与绘制矩形同源：按「运行时实际显示」的按钮算矩形（已剔除 Back、
+        // 重新等分）。命中列表再过滤掉占位/禁用项。命中不再依赖副作用累积。
+        const std::vector<gal::ui::PixelRect> hit_rects =
+            gal::ui::hud_hit_rects(bar, stage_w, stage_h, draw_count);
+
+        for (int di = 0; di < draw_count; ++di) {
+            const int i = draw_indices[di];
             const gal::ui::HudButtonAction hud_button =
                 gal::ui::hud_button_action(layout, i);
             const HudAction action = to_hud_action(hud_button);
             const char* label = gal::ui::hud_button_label(layout, i);
+            // 用 di（显示序号）+ draw_count 取等分矩形：Back 被剔除后其余按钮重新均分。
             const gal::ui::PixelRect item =
-                gal::ui::hud_button_rect(bar, stage_w, stage_h, i, count);
+                gal::ui::hud_button_rect(bar, stage_w, stage_h, di, draw_count);
             if (item.w <= 0.0f) continue;
             // 命中用窗口局部坐标（click_hud 直接比较）；绘制要加 window_pos ——
             // 之前只给胶囊底加了 window_pos，按钮在非 (0,0) 宿主里会整体偏移被裁掉。
@@ -2172,20 +2186,19 @@ void RuntimeStage::draw() {
             const ImVec2 local_max(local_min.x + item.w, local_min.y + item.h);
             const ImVec2 screen_min(local_min.x + window_pos.x, local_min.y + window_pos.y);
             const ImVec2 screen_max(screen_min.x + item.w, screen_min.y + item.h);
-            // 占位（None）与禁用（Back）按钮不可点、不注册命中：点了不该有任何反应，
-            // 更不能因为它映射到 Hide 而误把界面藏起来，或让 Back 吞掉点击却无反馈。
-            const bool disabled = hud_button == gal::ui::HudButtonAction::None ||
-                                  action == HudAction::Back;
-            if (!disabled && i < static_cast<int>(hit_rects.size())) {
-                const gal::ui::PixelRect& hit = hit_rects[i];
+            // 占位（None）按钮不可点、不注册命中：点了不该有任何反应，
+            // 更不能因为它映射到 Hide 而误把界面藏起来。
+            // （Back 已在 draw_indices 里被整体跳过，不会走到这里。）
+            const bool disabled = hud_button == gal::ui::HudButtonAction::None;
+            if (!disabled && di < static_cast<int>(hit_rects.size())) {
+                const gal::ui::PixelRect& hit = hit_rects[di];
                 hud_hits_.push_back({HitRect{ImVec2(stage_min_.x + hit.x, stage_min_.y + hit.y),
                                              ImVec2(stage_min_.x + hit.right(),
                                                     stage_min_.y + hit.bottom())},
                                      action});
             }
 
-            // 「返回」引擎没有历史回退能力：画成 45% 亮度的禁用观感、不响应 hover。
-            // 等分布局不变（count/rect 不动），只是禁用项不再注册命中。
+            // （「返回」已在 draw_indices 阶段整体跳过，运行时不再绘制、不留空格。）
             const bool hovered = interactive && !disabled &&
                                  mouse_local.x >= local_min.x && mouse_local.x <= local_max.x &&
                                  mouse_local.y >= local_min.y && mouse_local.y <= local_max.y;

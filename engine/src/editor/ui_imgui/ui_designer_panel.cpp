@@ -1669,19 +1669,27 @@ void UiDesignerPanel::draw_stage(core::AppContext& context) {
             // hud_button_label 这一份实现，数据改了预览自动跟上。
             // 排布对齐 runtime_stage.cpp 的扁平分支：图标带上、标签贴底留 2px，
             // 字号直接取元素字号（bar_font），旧的 ×0.62 会让预览比实机偏小。
+            // 与运行时一致：预览也跳过「返回」（运行时 hud_button_runtime_hidden
+            // 会隐藏它），其余按钮重新等分——否则预览 12 格、实机 11 格，位置错位。
             const int bar_count = gal::ui::hud_button_count(layout);
+            int draw_indices[bar_count > 0 ? bar_count : 1];
+            int draw_count = 0;
             for (int b = 0; b < bar_count; ++b) {
+                if (gal::ui::hud_button_runtime_hidden(gal::ui::hud_button_action(layout, b)))
+                    continue;
+                draw_indices[draw_count++] = b;
+            }
+            for (int di = 0; di < draw_count; ++di) {
+                const int b = draw_indices[di];
                 const gal::ui::PixelRect item =
-                    gal::ui::hud_button_rect(element, stage_w, stage_h, b, bar_count);
+                    gal::ui::hud_button_rect(element, stage_w, stage_h, di, draw_count);
                 if (item.w <= 0.0f || item.h <= 0.0f) continue;
                 const ImVec2 bmn(stage_min.x + item.x, stage_min.y + item.y);
                 const ImVec2 bmx(bmn.x + item.w, bmn.y + item.h);
-                // 「返回」引擎没有历史回退能力，运行时画成 45% 亮度且不响应 hover；
-                // 占位（None）按钮同样按禁用观感画。按动作判断而不是按下标，
-                // 作者改顺序后仍正确。
+                // 占位（None）按钮按禁用观感画（返回已被整体跳过，不进预览）。
+                // 按动作判断而不是按下标，作者改顺序后仍正确。
                 const bool disabled =
-                    gal::ui::hud_button_action(layout, b) == gal::ui::HudButtonAction::None ||
-                    gal::ui::hud_button_action(layout, b) == gal::ui::HudButtonAction::Back;
+                    gal::ui::hud_button_action(layout, b) == gal::ui::HudButtonAction::None;
                 const char* label = gal::ui::hud_button_label(layout, b);
                 const ImU32 item_text = disabled ? scaled_rgb(text, 0.45f) : text;
                 // 预览不参与 hover：运行时未注入回调时同样不画悬停底色、不设手型光标。
