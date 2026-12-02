@@ -6,11 +6,19 @@
 // 同样的判断，故上收为公共工具，避免两份实现逐渐漂移。
 // ---------------------------------------------------------------------------
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX // 防止 windows.h 定义 min/max 宏（会与 std::min/max 冲突）
+#endif
+#include <windows.h>
+#endif
 
 namespace gal::util {
 
@@ -83,6 +91,26 @@ inline std::string find_assets_root_walkup(const std::string& start_dir) {
     return std::string();
 }
 
+// UTF-8 路径 -> 宽字符路径（供 std::filesystem / _wfopen 等宽字符 API 使用）。
+// 为什么不用 std::filesystem::u8path：MSVC 的 u8path 在 Release + 中文路径下会触发
+// fail-fast 崩溃（0xC0000409，实测），且 C++20 已弃用它。手动走 MultiByteToWideChar
+// 完全可控，与项目「中文路径必须走宽字符」的既有约定一致。
+inline std::wstring utf8_to_wide(const std::string& utf8) {
+    if (utf8.empty()) return std::wstring();
+#ifdef _WIN32
+    const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                         static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) return std::wstring();
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                        &wide[0], size);
+    return wide;
+#else
+    // 非 Windows 兜底：假定执行字符集即 UTF-8，逐字节扩展（Linux/macOS 常见）。
+    return std::wstring(utf8.begin(), utf8.end());
+#endif
+}
+
 // 复制统计：供调用方记日志/提示。
 struct AssetCopyStats {
     int copied = 0;   // 成功复制
@@ -138,6 +166,61 @@ inline AssetCopyStats copy_referenced_assets(const std::string& src_root,
         }
     }
     return stats;
+}
+
+// 让工程「自包含」用的跨平台文件读写：Windows 走 CreateFileW/WriteFile（宽字符安全，
+// 绕开 MSVC 静态 CRT 的 ofstream 宽路径 bug），其他平台走 fstream 窄路径。
+
+// 把 data 写入 utf8_path（覆盖）。返回是否成功。失败不抛异常。
+inline bool write_file_utf8(const std::string& utf8_path,
+                            const std::vector<unsigned char>& data) {
+#ifdef _WIN32
+    const std::wstring wide = utf8_to_wide(utf8_path);
+    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BOOL ok = TRUE;
+    if (!data.empty()) {
+        DWORD written = 0;
+        ok = WriteFile(handle, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+        if (ok && written != data.size()) ok = FALSE;
+    }
+    CloseHandle(handle);
+    return ok != FALSE;
+#else
+    std::ofstream out(utf8_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    return out.good();
+#endif
+}
+
+// 读取 utf8_path 的全部内容到 out。返回是否成功。文件不存在/失败不抛异常。
+inline bool read_file_bytes_wide(const std::string& utf8_path,
+                                 std::vector<unsigned char>* out) {
+    if (out == nullptr) return false;
+    out->clear();
+#ifdef _WIN32
+    const std::wstring wide = utf8_to_wide(utf8_path);
+    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size)) { CloseHandle(handle); return false; }
+    out->resize(static_cast<std::size_t>(size.QuadPart));
+    DWORD read = 0;
+    const BOOL ok = ReadFile(handle, out->data(), static_cast<DWORD>(out->size()), &read, nullptr);
+    CloseHandle(handle);
+    if (!ok) return false;
+    out->resize(static_cast<std::size_t>(read));
+    return true;
+#else
+    std::ifstream in(utf8_path, std::ios::binary);
+    if (!in) return false;
+    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return in.good() || in.eof();
+#endif
 }
 
 } // namespace gal::util

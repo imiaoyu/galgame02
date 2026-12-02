@@ -1881,7 +1881,7 @@ void test_hud_config() {
     namespace ui = gal::ui;
     const float kStageW = 1280.0f;
     const float kStageH = 720.0f;
-    auto near = [](float a, float b) { return std::fabs(a - b) <= 1e-3f; };
+    auto nearly_eq = [](float a, float b) { return std::fabs(a - b) <= 1e-3f; };
 
     // ① 默认等价：默认布局的按钮集合与改造前固定 12 项逐项一致。
     ui::UiLayout layout = ui::UiLayout::default_layout();
@@ -1951,7 +1951,7 @@ void test_hud_config() {
     const ui::PixelRect b0 = ui::hud_button_rect(bar, kStageW, kStageH, 0, 3);
     const ui::PixelRect b2 = ui::hud_button_rect(bar, kStageW, kStageH, 2, 3);
     CHECK(b0.w > 0.0f && b2.w > 0.0f);
-    CHECK(near(b0.w, (bar_px.w - pad * 2.0f) / 3.0f)); // 3 等分
+    CHECK(nearly_eq(b0.w, (bar_px.w - pad * 2.0f) / 3.0f)); // 3 等分
     CHECK(b0.y >= bar_px.y - 1e-3f);
     CHECK(b0.bottom() <= bar_px.bottom() + 1e-3f);      // 纵向不出胶囊
     for (int i = 0; i < 3; ++i) {
@@ -2437,9 +2437,10 @@ void test_ui_variant_field() {
 // ③ 命中框纯函数：几何与 choice_item_rect / hud_button_rect / rail_button_rect 同源。
 void test_ui_hit_rects_pure() {
     namespace ui = gal::ui;
-    auto near = [](float a, float b) { return std::fabs(a - b) <= 1e-3f; };
+    auto nearly_eq = [](float a, float b) { return std::fabs(a - b) <= 1e-3f; };
     auto same = [&](const ui::PixelRect& a, const ui::PixelRect& b) {
-        return near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h);
+        return nearly_eq(a.x, b.x) && nearly_eq(a.y, b.y) && nearly_eq(a.w, b.w) &&
+               nearly_eq(a.h, b.h);
     };
     const ui::UiLayout layout = ui::UiLayout::default_layout();
     const float sw = 1280.0f, sh = 720.0f;
@@ -2451,12 +2452,12 @@ void test_ui_hit_rects_pure() {
         CHECK(hits.size() == 3);
         for (int i = 0; i < 3; ++i) {
             const ui::PixelRect item = ui::choice_item_rect(list, sw, sh, i, 3);
-            CHECK(near(hits[i].x, item.x) && near(hits[i].w, item.w) &&
-                  near(hits[i].h, item.h));
-            CHECK(near(hits[i].y, item.y + 6.0f)); // rise 作用在 y 上
+            CHECK(nearly_eq(hits[i].x, item.x) && nearly_eq(hits[i].w, item.w) &&
+                  nearly_eq(hits[i].h, item.h));
+            CHECK(nearly_eq(hits[i].y, item.y + 6.0f)); // rise 作用在 y 上
         }
         // grow=Up：第 0 项贴 list 底边，第 1 项在其上方一个 item_gap。
-        CHECK(near(hits[1].bottom(), hits[0].y - ui::scale_px(list.item_gap, sh)));
+        CHECK(nearly_eq(hits[1].bottom(), hits[0].y - ui::scale_px(list.item_gap, sh)));
         // rise=0 时命中矩形与静态几何完全一致（命中就是最终绘制矩形）。
         for (int i = 0; i < 3; ++i) {
             CHECK(same(ui::choice_hit_rects(list, sw, sh, 3, 0.0f)[i],
@@ -2493,7 +2494,7 @@ void test_ui_hit_rects_pure() {
             CHECK(hits[i].w > 0.0f && hits[i].h > 0.0f);
         }
         for (int i = 0; i + 1 < 4; ++i) {
-            CHECK(near(hits[i + 1].y, hits[i].bottom())); // 纵向不重叠、不留缝
+            CHECK(nearly_eq(hits[i + 1].y, hits[i].bottom())); // 纵向不重叠、不留缝
         }
         // 极小窗：命中格子仍用下限基准，保持可点高度。
         const std::vector<ui::PixelRect> tiny = ui::rail_hit_rects(rail, 854.0f, 240.0f);

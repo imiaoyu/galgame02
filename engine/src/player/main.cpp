@@ -20,6 +20,7 @@
 #include "gal/player/player_app.h"
 
 #include <cstdio>
+#include <cstdio>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -66,11 +67,16 @@ int main(int argc, char** argv) {
     // 不依赖编辑器手动保存，命令行就能拿到一份能跑的模板工程。
     if (!dump_template.empty()) {
         std::string error;
+        std::fprintf(stderr, "[diag] dump-template: before project_save: %s\n",
+                     dump_template.c_str());
+        std::fflush(stderr);
         if (!gal::ir::project_save(gal::ir::make_multi_ending_template(),
                                    dump_template, &error)) {
             std::fprintf(stderr, "dump-template 失败: %s\n", error.c_str());
             return 1;
         }
+        std::fprintf(stderr, "[diag] dump-template: project_save OK, returning 0\n");
+        std::fflush(stderr);
         return 0;
     }
 

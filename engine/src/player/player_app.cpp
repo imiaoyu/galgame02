@@ -34,6 +34,7 @@ PlayerApp::~PlayerApp() {
 }
 
 bool PlayerApp::initialize(const std::string& project_path) {
+    SDL_Log("[init] enter initialize: %s", project_path.c_str());
     ui_imgui::SdlImguiHost::Config config;
     config.width = 1280;
     config.height = 720;
@@ -46,9 +47,12 @@ bool PlayerApp::initialize(const std::string& project_path) {
         project_ = ir::make_sample_project();
         notify("工程加载失败（" + error + "），已载入内置示例");
     }
+    SDL_Log("[init] project loaded: %s", project_.name.c_str());
     config.title = project_.name.empty() ? "Galgame" : project_.name;
 
+    SDL_Log("[init] creating host window");
     if (!host_.create(config)) return false;
+    SDL_Log("[init] host created");
 
     // 示例工程用 Summer Pockets 风（浅底海蓝）预设，游戏内 UI 默认走配套的
     // 扁平对白布局；作者若要其它观感，可在工程里覆盖 token 或换内置主题。

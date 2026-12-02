@@ -3,7 +3,10 @@
 #include "gal/core/json.h"
 #include "gal/util/action_meta.h"
 #include "gal/ir/migration.h"
+#include "gal/util/path_util.h"
 
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -360,29 +363,26 @@ bool project_from_json(const std::string& text, Project* out, std::string* error
 }
 
 bool project_save(const Project& project, const std::string& path, std::string* error) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (error) *error = "无法写入文件: " + path;
-        return false;
-    }
+    // 中文工程路径：走 write_file_utf8（Windows 用 CreateFileW 宽字符，绕开 MSVC 静态
+    // CRT 的 ofstream 宽路径 bug——实测 Release + 中文路径下 ofstream 打不开）。
     const std::string text = project_to_json(project);
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!out) {
-        if (error) *error = "写入文件失败: " + path;
+    std::vector<unsigned char> bytes(text.begin(), text.end());
+    if (!gal::util::write_file_utf8(path, bytes)) {
+        if (error) *error = "无法写入文件: " + path;
         return false;
     }
     return true;
 }
 
 bool project_load(const std::string& path, Project* out, std::string* error) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    // 同 project_save：中文路径走 read_file_bytes_wide（CreateFileW 宽字符）。
+    std::vector<unsigned char> bytes;
+    if (!gal::util::read_file_bytes_wide(path, &bytes)) {
         if (error) *error = "无法读取文件: " + path;
         return false;
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return project_from_json(ss.str(), out, error);
+    const std::string text(bytes.begin(), bytes.end());
+    return project_from_json(text, out, error);
 }
 
 namespace {
