@@ -436,6 +436,30 @@ Action jump(const std::string& target) {
     return a;
 }
 
+// 单个选项：text + 跳转目标。供模板函数组装 Choice 的 choices 列表用。
+Choice choice(const std::string& text, const std::string& target) {
+    Choice c;
+    c.text = text;
+    c.target_node = target;
+    return c;
+}
+
+// 条件分支：表达式为真走 t，否则走 f。引擎 Condition 只有真/假两出口，
+// 多路分支靠多个 Condition 串联（模板里演示这个关键范式）。
+Action condition(const std::string& expression, const std::string& t,
+                 const std::string& f) {
+    Action a = act(ActionType::Condition);
+    a.expression = expression;
+    a.true_node = t;
+    a.false_node = f;
+    return a;
+}
+
+// 标记剧情结束：当前节点到此收尾（结局节点用）。
+Action end_node() {
+    return act(ActionType::End);
+}
+
 } // namespace
 
 Project make_sample_project() {
@@ -636,22 +660,6 @@ Project make_multi_ending_template() {
     scene.title = "多结局故事";
     scene.entry_node = "node_01";
 
-    // 局部辅助：选项（text + 跳转目标）与条件（表达式 + 真/假分支），减少样板。
-    auto choice = [](const std::string& text, const std::string& target) {
-        ir::Choice c;
-        c.text = text;
-        c.target_node = target;
-        return c;
-    };
-    auto condition = [](const std::string& expression, const std::string& t,
-                        const std::string& f) {
-        Action a = act(ActionType::Condition);
-        a.expression = expression;
-        a.true_node = t;
-        a.false_node = f;
-        return a;
-    };
-
     // node_01 开场：铺背景 / 音乐 / 立绘，给两句示范对白。
     Node n1;
     n1.id = "node_01";
@@ -734,9 +742,6 @@ Project make_multi_ending_template() {
         jump("node_07"),
     };
 
-    // node_05 分流：affection >= 2 走好结局，否则再判 >= 1 走普通结局，其余坏结局。
-    // 说明：node_03 已 +1，node_04 的选项若要真正影响结局，可在各选项后各加一个
-    // SetVariable（如把"握住她的手"后再 +1）。模板保持最简，作者按需扩展。
     // node_07 分流：两级 Condition 按 affection 阈值把三个结局串起来。
     // affection 是 0/1/2 三档：>=2 走结局 A；否则 >=1 走结局 B；都不满足走结局 C。
     // 用两个 Condition 而不是一个多路开关，是因为引擎的 Condition 只有真/假两个出口——
@@ -798,6 +803,223 @@ Project make_multi_ending_template() {
     };
 
     scene.nodes = {n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11};
+    p.scenes.push_back(std::move(scene));
+    return p;
+}
+
+// 画廊 + 存档模板：演示两个"系统怎么接进剧情"的机制（分支本身很简单）。
+//   - 画廊(CG 鉴赏)：运行时宿主把 GalleryStore 注入 StoryRunner 后，每次 Background
+//     切换会自动 unlock_cg(资源 id)、每个 End 会自动 mark_ending。作者只需在关键
+//     节点放不同的背景/立绘资源、给每个结局一个 End，画廊就自动填充——无需手写解锁代码。
+//   - 存档：引擎提供 16 槽存档(含自动存档)，玩家在任意对白停点都能存/读，
+//     作者无需在剧情里做任何事。
+// 分支故意保持极简(一个选项、两条结局)，把注意力放在"系统已接好、开箱即用"上。
+Project make_gallery_save_template() {
+    Project p;
+    p.name = "画廊与存档模板";
+    p.version = "1.0";
+    p.entry_scene = "main";
+    p.initial_variables["affection"] = "0";
+    p.characters = {
+        {"heroine", "她", "#ff6f91", "sprite_sakura", "女主角。换成你的角色。"},
+        {"protagonist", "我", "#6fa8ff", "sprite_protag", "主角。玩家视角。"},
+    };
+    // 四张不同背景 = 画廊里四个可解锁 CG 条目；两个结局 = 结局表两条。
+    p.resources = {
+        {"bg_rooftop", "Background image/seitokai_hiru.jpg", "image"},
+        {"bg_rain", "Background image/seitokai_ame.jpg", "image"},
+        {"bg_after", "Background image/seitokai_yugata.jpg", "image"},
+        {"bg_street", "Background image/yoru.jpg", "image"},
+        {"sprite_sakura", "Character/女主1/VirtualTiesCharacter_01.png", "image"},
+        {"sprite_protag", "Character/女主2/VirtualTiesCharacter_05.png", "image"},
+        {"bgm_main", "Backmusic/yume.mp3", "audio"},
+    };
+
+    Scene scene;
+    scene.id = "main";
+    scene.title = "画廊与存档";
+    scene.entry_node = "node_01";
+
+    // node_01 开场（解锁 CG#1：bg_rooftop）。
+    Node n1;
+    n1.id = "node_01";
+    n1.title = "开场";
+    n1.editor_x = 0.0f;
+    n1.editor_y = 0.0f;
+    n1.actions = {
+        bg("bg_rooftop"),
+        audio("bgm", "play", "bgm_main"),
+        sprite("sprite_sakura", "right", 600),
+        say("她", "和我一起去海边吧。听说那里的黄昏，能把人染成金色。"),
+        jump("node_02"),
+    };
+
+    // node_02 一个选项：两条路去不同地点（各解锁一张 CG）。
+    Node n2;
+    n2.id = "node_02";
+    n2.title = "选择 · 去哪里";
+    n2.editor_x = 340.0f;
+    n2.editor_y = 0.0f;
+    n2.actions = {
+        say("我", "海边啊……那就出发吧。"),
+        act(ActionType::Choice),
+    };
+    n2.actions.back().choices = {choice("先去看夕阳", "node_03"),
+                                 choice("先沿着街道走", "node_04")};
+
+    // node_03 分支 A（解锁 CG#2：bg_rain→黄昏路）→ 结局 A。
+    Node n3;
+    n3.id = "node_03";
+    n3.title = "支线 · 黄昏的路";
+    n3.editor_x = 680.0f;
+    n3.editor_y = -140.0f;
+    n3.actions = {
+        bg("bg_after"),
+        say("我", "我们沿着河堤走到黄昏，天空像被打翻的颜料。"),
+        jump("node_05"),
+    };
+
+    // node_04 分支 B（解锁 CG#3：bg_street→夜街）→ 结局 B。
+    Node n4;
+    n4.id = "node_04";
+    n4.title = "支线 · 夜色的街";
+    n4.editor_x = 680.0f;
+    n4.editor_y = 140.0f;
+    n4.actions = {
+        bg("bg_street"),
+        say("我", "我们穿过夜色的商店街，灯一盏盏亮起来。"),
+        jump("node_05"),
+    };
+
+    // node_05 汇流 → 第二个背景（解锁 CG#4：bg_rain）→ 分流到两个结局。
+    Node n5;
+    n5.id = "node_05";
+    n5.title = "海边 · 黄昏";
+    n5.editor_x = 1020.0f;
+    n5.editor_y = 0.0f;
+    n5.actions = {
+        bg("bg_rain"),
+        say("她", "到海边了。黄昏把海面染成一片金红。"),
+        act(ActionType::Choice),
+    };
+    n5.actions.back().choices = {choice("陪她看到最后", "node_06"),
+                                 choice("提前回去", "node_07")};
+
+    // node_06 结局 A。
+    Node n6;
+    n6.id = "node_06";
+    n6.title = "结局 A · 金色黄昏";
+    n6.editor_x = 1360.0f;
+    n6.editor_y = -120.0f;
+    n6.actions = {
+        say("她", "谢谢你陪我看完这场黄昏。"),
+        say("我", "明年，我们再来。"),
+        end_node(),
+    };
+
+    // node_07 结局 B。
+    Node n7;
+    n7.id = "node_07";
+    n7.title = "结局 B · 未尽的黄昏";
+    n7.editor_x = 1360.0f;
+    n7.editor_y = 120.0f;
+    n7.actions = {
+        say("她", "你先回去了。我一个人，看完了剩下的黄昏。"),
+        say("我", "下次，我会陪你看到最后。"),
+        end_node(),
+    };
+
+    scene.nodes = {n1, n2, n3, n4, n5, n6, n7};
+    p.scenes.push_back(std::move(scene));
+    return p;
+}
+
+// 选项影响结局模板：演示"选项直接决定走向"这种最直白的分支——不加数值、不累积，
+// 每个选项各自通向一个独立展开的结局。与"多结局模板"(数值累积+阈值分流)相对：
+// 那个教"选择有累积后果"，这个教"选项即岔路"，作者按剧情需要二选一。
+// 三条支线各自独立展开(不同地点/不同氛围)，让作者看到"支线可以很不一样"。
+Project make_choice_branching_template() {
+    Project p;
+    p.name = "选项影响结局模板";
+    p.version = "1.0";
+    p.entry_scene = "main";
+    p.characters = {
+        {"heroine", "她", "#ff6f91", "sprite_sakura", "女主角。换成你的角色。"},
+        {"protagonist", "我", "#6fa8ff", "sprite_protag", "主角。玩家视角。"},
+    };
+    p.resources = {
+        {"bg_rooftop", "Background image/seitokai_hiru.jpg", "image"},
+        {"bg_rain", "Background image/seitokai_ame.jpg", "image"},
+        {"bg_after", "Background image/seitokai_yugata.jpg", "image"},
+        {"bg_street", "Background image/yoru.jpg", "image"},
+        {"sprite_sakura", "Character/女主1/VirtualTiesCharacter_01.png", "image"},
+        {"sprite_protag", "Character/女主2/VirtualTiesCharacter_05.png", "image"},
+        {"bgm_main", "Backmusic/yume.mp3", "audio"},
+    };
+
+    Scene scene;
+    scene.id = "main";
+    scene.title = "选项影响结局";
+    scene.entry_node = "node_01";
+
+    // node_01 开场：抛出核心抉择。
+    Node n1;
+    n1.id = "node_01";
+    n1.title = "开场 · 三岔路口";
+    n1.editor_x = 0.0f;
+    n1.editor_y = 0.0f;
+    n1.actions = {
+        bg("bg_rooftop"),
+        audio("bgm", "play", "bgm_main"),
+        sprite("sprite_sakura", "right", 600),
+        say("她", "毕业之后，你打算去哪里？"),
+        say("我", "我还没想好。也许……先走一段看看。"),
+        act(ActionType::Choice),
+    };
+    n1.actions.back().choices = {choice("留在故乡", "node_02"),
+                                 choice("去远方的城市", "node_03"),
+                                 choice("四处旅行", "node_04")};
+
+    // node_02 支线 A：留在故乡 → 结局 A。
+    Node n2;
+    n2.id = "node_02";
+    n2.title = "支线 · 留在故乡";
+    n2.editor_x = 400.0f;
+    n2.editor_y = -160.0f;
+    n2.actions = {
+        bg("bg_rain"),
+        say("我", "我留了下来，守着这条每天走的老街。"),
+        say("她", "那我们就能一直在一起，看每一场雨。"),
+        end_node(),
+    };
+
+    // node_03 支线 B：去远方 → 结局 B。
+    Node n3;
+    n3.id = "node_03";
+    n3.title = "支线 · 去远方的城市";
+    n3.editor_x = 400.0f;
+    n3.editor_y = 0.0f;
+    n3.actions = {
+        bg("bg_after"),
+        say("我", "我登上了去远方的列车，把故乡放进了行李箱。"),
+        say("她", "我会在这里，等你想回来的时候。"),
+        end_node(),
+    };
+
+    // node_04 支线 C：四处旅行 → 结局 C。
+    Node n4;
+    n4.id = "node_04";
+    n4.title = "支线 · 四处旅行";
+    n4.editor_x = 400.0f;
+    n4.editor_y = 160.0f;
+    n4.actions = {
+        bg("bg_street"),
+        say("我", "我背起包，走过一个又一个陌生的城市。"),
+        say("她", "旅途中，你会想起谁？"),
+        end_node(),
+    };
+
+    scene.nodes = {n1, n2, n3, n4};
     p.scenes.push_back(std::move(scene));
     return p;
 }

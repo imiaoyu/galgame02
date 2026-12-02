@@ -2618,6 +2618,80 @@ void test_multi_ending_template_paths() {
     }
 }
 
+// 画廊+存档模板：验证分支结构（画廊 CG/结局的解锁由运行时宿主注入的 GalleryStore
+// 回调驱动，StoryRunner 不含该逻辑，故这里只验证剧情分支可达 + 节点拓扑正确）。
+void test_gallery_save_template_paths() {
+    using gal::game::StoryRunner;
+    auto run_to_choice_or_end = [](StoryRunner& r) {
+        int steps = 0;
+        while (steps++ < 60) {
+            if (r.state().finished || !r.state().pending_choices.empty()) return;
+            r.advance();
+        }
+    };
+
+    // 路径1：选项(0) 先看夕阳 → node_03 → 汇流 node_05 → 选项(0) → 结局 A(node_06)。
+    {
+        gal::ir::Project project = gal::ir::make_gallery_save_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        CHECK(runner.node_id() == "node_01");
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().pending_choices.size() == 2); // node_02 两个选项
+        CHECK(runner.choose(0)); // 先看夕阳 → node_03（过渡，jump 到 node_05）
+        run_to_choice_or_end(runner);
+        // node_03 无 Choice，runner 穿过它的 jump 直接到 node_05（汇流，有 Choice）才停。
+        CHECK(runner.node_id() == "node_05");
+        CHECK(runner.state().pending_choices.size() == 2); // node_05 两个选项
+        CHECK(runner.choose(0)); // 陪她看到最后 → 结局 A
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == "node_06");
+    }
+    // 路径2：选项(1) 沿街道走 → node_04 → 汇流 node_05 → 选项(1) → 结局 B(node_07)。
+    {
+        gal::ir::Project project = gal::ir::make_gallery_save_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        run_to_choice_or_end(runner);
+        CHECK(runner.choose(1)); // 沿街道走 → node_04（过渡，jump 到 node_05）
+        run_to_choice_or_end(runner);
+        // node_04 无 Choice，runner 穿过它直抵 node_05。
+        CHECK(runner.node_id() == "node_05");
+        CHECK(runner.choose(1)); // 提前回去 → 结局 B
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == "node_07");
+    }
+}
+
+// 选项影响结局模板：三个选项各自直达一个独立结局（选项即岔路，无汇流无数值）。
+void test_choice_branching_template_paths() {
+    using gal::game::StoryRunner;
+    auto run_to_choice_or_end = [](StoryRunner& r) {
+        int steps = 0;
+        while (steps++ < 60) {
+            if (r.state().finished || !r.state().pending_choices.empty()) return;
+            r.advance();
+        }
+    };
+
+    // 三个选项分别直达三个结局（node_02/03/04），且都是第一层选项（无二次选项）。
+    const char* kEndingNodes[] = {"node_02", "node_03", "node_04"};
+    for (int choice_index = 0; choice_index < 3; ++choice_index) {
+        gal::ir::Project project = gal::ir::make_choice_branching_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        CHECK(runner.node_id() == "node_01");
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().pending_choices.size() == 3); // node_01 三个选项
+        CHECK(runner.choose(static_cast<std::size_t>(choice_index)));
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == kEndingNodes[choice_index]);
+    }
+}
+
 int main() {
     test_asset_drawer_find_resource();
     test_asset_drawer_thumbnail_fallback();
@@ -2632,6 +2706,8 @@ int main() {
     test_advance_to_choice();
     test_choice_branch_and_condition();
     test_multi_ending_template_paths();
+    test_gallery_save_template_paths();
+    test_choice_branching_template_paths();
     test_save_load();
     test_ir_migration();
     test_utf8_resource_paths();

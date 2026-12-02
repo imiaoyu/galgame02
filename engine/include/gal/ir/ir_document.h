@@ -185,4 +185,15 @@ Project make_empty_project(const std::string& name,
 // 三个结局串起来、各结局 End 收尾。作者从"改一个已经能跑通的成品"起步。
 Project make_multi_ending_template();
 
+// 画廊 + 存档模板：演示两个"系统怎么接进剧情"的机制（分支本身极简）。
+// 运行时宿主把 GalleryStore 注入后，Background 切换自动解锁 CG、每个 End 自动
+// 记录结局——作者只需在关键节点放不同背景/立绘、给结局 End，画廊自动填充；
+// 存档由引擎 16 槽系统提供，剧情里无需任何代码。
+Project make_gallery_save_template();
+
+// 选项影响结局模板：演示"选项直接决定走向"这种最直白的分支——不加数值、
+// 不累积，三个选项各自通向独立展开的结局。与多结局模板（数值累积+阈值分流）
+// 相对：那个教"选择有累积后果"，这个教"选项即岔路"。
+Project make_choice_branching_template();
+
 } // namespace gal::ir

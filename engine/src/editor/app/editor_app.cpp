@@ -918,15 +918,18 @@ void EditorApp::create_new_project(const std::string& name, const std::string& s
                                    bool opening_say, int template_index) {
     // 按向导选的起始模板生成工程：
     //   0 = 空白工程（原行为）：结构完整但内容空，由作者从零搭。
-    //   1 = 多结局模板：一张「好感度 → 3 结局」的完整分支图，作者改成自己的故事即可。
-    // 两者都走同一套 reset 流程，差别只在初始 IR 数据。
-    if (template_index == 1) {
-        project_ = ir::make_multi_ending_template();
-        // 模板自带工程名/场景名，但尊重作者在向导里填的名字。
-        if (!name.empty()) project_.name = name;
-    } else {
-        project_ = ir::make_empty_project(name, scene_title, opening_say);
+    //   1 = 多结局模板：一张「好感度 → 3 结局」的完整分支图。
+    //   2 = 画廊+存档模板：演示 CG 鉴赏与存档怎么接进剧情。
+    //   3 = 选项影响结局：三个选项各自通向独立结局（选项即岔路）。
+    // 三者都走同一套 reset 流程，差别只在初始 IR 数据。
+    switch (template_index) {
+        case 1: project_ = ir::make_multi_ending_template(); break;
+        case 2: project_ = ir::make_gallery_save_template(); break;
+        case 3: project_ = ir::make_choice_branching_template(); break;
+        default: project_ = ir::make_empty_project(name, scene_title, opening_say); break;
     }
+    // 模板自带工程名/场景名，但尊重作者在向导里填的名字（空白工程 name 已在生成时用上）。
+    if (template_index > 0 && !name.empty()) project_.name = name;
     // 复用既有切换清理：退出游戏模式 + 推进 project_generation + 清命令历史 +
     // 重置选区 + 取消未提交的界面事务 + 注册资源（空表）。顺序与 load_project_from_disk
     // 完全一致，漏掉任一步都可能让撤销/面板写到旧工程的悬空指针。
@@ -964,18 +967,31 @@ void EditorApp::draw_new_project_wizard() {
     ImGui::InputText("初始场景名", &new_project_scene_);
     ImGui::SetItemTooltip("初始场景的显示名，内部 id 固定为 main。");
 
-    // 起始模板：空白 = 原行为；多结局 = 一张能跑通的分支图，改成自己的故事即可。
+    // 起始模板：空白 = 原行为；三个现成模板各教一种核心范式，改成自己的故事即可。
     // 对非程序员这是最大的冷启动助力——不用面对空节点图不知所措。
-    const char* kTemplates[] = {"空白工程（从零搭）", "多结局模板（好感度→3 结局）"};
-    ImGui::Combo("起始模板", &new_project_template_, kTemplates, 2);
-    if (new_project_template_ == 1) {
-        ImGui::SetItemTooltip("自带一条完整的「选择→好感度→3 个结局」分支链，\n"
-                              "打开就能运行。把对白换成你的故事、调好感度阈值即可。");
-        // 模板已含完整对白，开场对白示范 checkbox 对它无意义，置灰。
+    const char* kTemplates[] = {
+        "空白工程（从零搭）",
+        "多结局模板（好感度→3 结局）",
+        "画廊+存档模板（CG 鉴赏+16 槽存档）",
+        "选项影响结局（选项即岔路）",
+    };
+    ImGui::Combo("起始模板", &new_project_template_, kTemplates, 4);
+    if (new_project_template_ > 0) {
+        // 每个模板自带完整对白，开场对白示范 checkbox 对它们无意义，置灰。
+        const char* tip = "";
+        switch (new_project_template_) {
+            case 1: tip = "自带「选择→好感度→3 个结局」分支链，打开就能运行。\n"
+                          "把对白换成你的故事、调好感度阈值即可。"; break;
+            case 2: tip = "演示画廊(CG 鉴赏)与存档怎么接进剧情：关键节点放不同背景\n"
+                          "就自动解锁 CG、每个结局自动进结局表。分支极简，聚焦机制。"; break;
+            case 3: tip = "三个选项各自通向独立展开的结局，不加数值不累积。\n"
+                          "与多结局模板相对：那个教累积分流，这个教选项即岔路。"; break;
+        }
+        ImGui::SetItemTooltip(tip);
         ImGui::BeginDisabled();
         ImGui::Checkbox("创建开场对白示范", &new_project_opening_say_);
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("多结局模板自带对白，此选项不适用。");
+        ImGui::SetItemTooltip("模板自带对白，此选项不适用。");
     } else {
         ImGui::Checkbox("创建开场对白示范", &new_project_opening_say_);
         ImGui::SetItemTooltip("勾选后初始场景会有一句占位对白，打开编辑器就有内容可改。\n"
