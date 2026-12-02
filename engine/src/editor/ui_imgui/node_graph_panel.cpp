@@ -33,9 +33,20 @@ constexpr float kZoomMax = 2.0f;
 constexpr const char* kContextPopup = "node_graph_context_menu";
 constexpr const char* kNewNodePopup = "node_graph_new_node_menu";
 constexpr const char* kLinkTargetPopup = "node_graph_link_target_menu";
+constexpr const char* kRetargetPopup = "node_graph_retarget_menu";
 
 // 危险操作统一用红色文字提示（不依赖主题，保证"删除"始终醒目）。
 const ImVec4 kDangerColor(1.0f, 0.40f, 0.40f, 1.0f);
+
+// 搜索串的简单哈希：只用来判断"查询变了没"（变了就把回车循环游标归零），不作他用。
+std::size_t search_query_hash(const std::string& query) {
+    std::size_t hash = 1469598103934665603ull; // FNV-1a 偏移基数
+    for (char c : query) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 1099511628211ull; // FNV-1a 素数
+    }
+    return hash;
+}
 
 // Theme 的 0xRRGGBBAA -> ImDrawList 的 IM_COL32，统一走 color_util。
 ImU32 to_imgui_color(std::uint32_t rgba) {
@@ -191,6 +202,17 @@ void append_jump_and_link(core::AppContext& context, gal::ir::Scene& scene, std:
         context.commands, &scene, node_id, slot, scene.nodes[dst].id);
 }
 
+// 改已有连线的目标端：语义与新建连线完全一致，落地走 dispatch_node_link_target（幂等——
+// 目标与现状相同 / 源出口定位越界时不入历史，返回 false），经 CommandBus 可撤销。
+bool commit_retarget(core::AppContext& context, gal::ir::Scene& scene, int src,
+                     const gal::editor::ui_imgui::NodeOutPort& slot, int dst) {
+    if (src < 0 || dst < 0 || src == dst) return false;
+    if (static_cast<std::size_t>(dst) >= scene.nodes.size()) return false;
+    return gal::editor::ui_imgui::dispatch_node_link_target(
+        context.commands, &scene, scene.nodes[static_cast<std::size_t>(src)].id, slot,
+        scene.nodes[static_cast<std::size_t>(dst)].id);
+}
+
 } // namespace
 
 NodeGraphPanel::NodeGraphPanel(gal::ir::Project* project) : project_(project) {}
@@ -211,6 +233,14 @@ void NodeGraphPanel::enter_level(const std::string& parent_id) {
     marquee_active_ = false;
     context_node_ = -1;
     focus_request_ = 0;
+    // 换层级清掉搜索与改目标残留：命中集合是按旧层算的，留着会淡化错节点。
+    search_query_.clear();
+    search_focus_ = false;
+    search_focus_node_.clear();
+    search_match_count_ = 0;
+    search_index_ = 0;
+    retarget_active_ = false;
+    retarget_menu_pending_ = false;
     // 进层级后把视图居中：本层节点数通常很少，居中比沿用旧平移更直观。
     center_level_request_ = true;
 }
@@ -227,6 +257,14 @@ void NodeGraphPanel::enter_action_view(const std::string& node_id) {
     drag_group_.clear();
     marquee_active_ = false;
     context_node_ = -1;
+    // 钻入 Action 视图同样清掉搜索与改目标残留（改目标依赖节点图画布的端口缓存）。
+    search_query_.clear();
+    search_focus_ = false;
+    search_focus_node_.clear();
+    search_match_count_ = 0;
+    search_index_ = 0;
+    retarget_active_ = false;
+    retarget_menu_pending_ = false;
 }
 
 void NodeGraphPanel::exit_action_view() {
@@ -325,9 +363,15 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
             const float content_h = expanded ? kActH + 40.0f : kActH;
             const float branch_extra =
                 static_cast<float>(branch_count(node->actions[i])) * kBranchChipH;
-            // 蛇形：偶数行从左到右，奇数行从右到左，避免长链折返时连线穿过盒子。
-            const std::size_t c = (row % 2 == 0) ? col : (per_row - 1 - col);
-            const float ex = c * (kActW + kActGapX);
+            // 布局：全部左→右排布（不做蛇形反向）。
+            // 之前用蛇形（偶数行左→右、奇数行右→左）想让连线不穿盒子，但序号按执行下标
+            // i+1 标注，与蛇形的视觉位置重排必然打架——截图里出现「1 2 4 3 5」配上
+            // 「2→4→3→5」连线，序号误导执行流向。改为统一左→右后：视觉位置 = 执行顺序 =
+            // 序号，三者一致；折行时连线从本行右端绕到下一行左端（标准流程图画法）。
+            // kActOriginX：整组内容相对画布左缘的初始边距。col=0 不贴画布 x=0，否则第一张
+            // 卡片的左侧圆角/边框会被画布左边缘裁掉（截图里标题被削成半个字）。
+            constexpr float kActOriginX = 30.0f;
+            const float ex = kActOriginX + col * (kActW + kActGapX);
             const float ey = row * (kActH + kActGapY);
             worlds.push_back({ex, ey, content_h, content_h + branch_extra});
             ++col;
@@ -447,6 +491,13 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
                     ImVec2(b.mx.x, b.mn.y + title_h), border, 1.0f);
 
         // 标题栏：序号 + 类型中文标签。
+        // 卡片内容裁剪：卡片宽固定 kActW，长摘要（如长对白）不加裁剪会横向溢出、
+        // 与右侧相邻卡片文字叠在一起（截图 #1 缺陷）。PushClipRect 把内容限制在
+        // 本卡片矩形内，超出部分自动截断，绝不外溢。标题文字纵向略高于 title_h 顶，
+        // 故裁剪上沿外扩 4px 防标题被削顶；左右下沿贴卡片边，右沿内收 2px 露出边框。
+        const ImVec2 cr_min(b.mn.x, b.mn.y - 4.0f * zoom);
+        const ImVec2 cr_max(b.mx.x - 2.0f * zoom, b.mx.y);
+        dl->PushClipRect(cr_min, cr_max, true);
         char head[64];
         std::snprintf(head, sizeof(head), "%zu. %s", i + 1, meta.label_zh);
         const float fs = ImGui::GetFontSize() * zoom;
@@ -549,6 +600,7 @@ void NodeGraphPanel::draw_action_view(core::AppContext& context, gal::ir::Scene*
                 break;
             default: break;
         }
+        dl->PopClipRect();
     }
 
     // ---- 内联编辑浮窗：展开某个 Action 时，在它旁边弹出编辑窗口 ----
@@ -862,6 +914,55 @@ void NodeGraphPanel::draw(core::AppContext& context) {
     ImGui::TextDisabled("%s", zoom_buf);
     line_w += zoom_w;
 
+    // ---- 搜索框：按 title / id 过滤当前层节点，回车在命中节点间循环聚焦 ----
+    // 命中的节点照常显示，未命中的由画布叠半透明遮罩淡化；空查询 = 全部匹配。
+    {
+        const float search_w = 170.0f;
+        ensure_fit(search_w);
+        ImGui::SameLine();
+        ImGui::PushID("node_graph_search");
+        if (ImGui::InputTextWithHint("##search", "搜索节点 (回车跳转)", &search_query_)) {
+            search_index_ = 0; // 查询变了，回车循环从头开始
+        }
+        const bool query_active = ImGui::IsItemActive();
+        const bool enter_pressed = query_active && (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+                                                    ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+        ImGui::PopID();
+        if (!search_query_.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("×##clear_search")) {
+                search_query_.clear();
+                search_index_ = 0;
+            }
+        }
+        // 回车：把第 search_index_ 个命中节点标记为待聚焦（画布已知尺寸后居中 + 选中），
+        // 再按一次跳到下一个，循环往复——连续回车即可在命中节点之间巡览。
+        if (enter_pressed && search_match_count_ > 0 && scene != nullptr) {
+            search_index_ %= search_match_count_;
+            std::size_t seen = 0;
+            std::string matched;
+            for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+                if (!node_matches_query(scene->nodes[i], search_query_)) continue;
+                if (seen == search_index_) {
+                    matched = scene->nodes[i].id;
+                    break;
+                }
+                ++seen;
+            }
+            if (!matched.empty()) {
+                search_focus_ = true;
+                search_focus_node_ = matched;
+            }
+            search_index_ = (search_index_ + 1) % search_match_count_;
+        }
+        if (!search_query_.empty()) {
+            ensure_fit(72.0f);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu 命中", search_match_count_);
+            line_w += 72.0f;
+        }
+    }
+
     // 处理外部聚焦请求（工程树双击 / 校验面板点击）：把节点居中并选中。
     if (focus_request_ > 0 && scene != nullptr && project_ != nullptr) {
         const std::size_t index = static_cast<std::size_t>(focus_request_ - 1);
@@ -884,6 +985,41 @@ void NodeGraphPanel::draw(core::AppContext& context) {
     }
     canvas_w_ = avail.x;
     canvas_h_ = avail.y;
+
+    // ---- 搜索过滤：算出当前查询下哪些节点命中（只在本层可见节点里找）----
+    // matched_ids 同时喂给两处：画布给未命中的节点叠半透明遮罩淡化；回车跳转从中挑目标。
+    // 查询变化时把回车循环游标归零，避免停在旧查询的游标位置上。
+    std::unordered_set<std::string> matched_ids;
+    search_match_count_ = 0;
+    const bool search_active = scene != nullptr && !search_query_.empty();
+    if (search_active) {
+        const std::size_t hash = search_query_hash(search_query_);
+        if (hash != search_query_hash_) {
+            search_query_hash_ = hash;
+            search_index_ = 0;
+        }
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            if (node_matches_query(scene->nodes[i], search_query_)) {
+                matched_ids.insert(scene->nodes[i].id);
+                ++search_match_count_;
+            }
+        }
+    }
+
+    // ---- 处理搜索回车跳转：把命中的节点居中并选中（与工程树双击 / 校验定位同口径）----
+    if (search_focus_ && scene != nullptr && !search_focus_node_.empty()) {
+        for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+            if (scene->nodes[i].id != search_focus_node_) continue;
+            if (canvas_w_ > 1.0f && canvas_h_ > 1.0f) {
+                pan_x_ = canvas_w_ * 0.5f / zoom_ - (scene->nodes[i].editor_x + kNodeWidth * 0.5f);
+                pan_y_ = canvas_h_ * 0.5f / zoom_ - (scene->nodes[i].editor_y + kNodeHeight * 0.5f);
+            }
+            core::select_node(*project_, context, scene->id, scene->nodes[i].id);
+            break;
+        }
+        search_focus_ = false;
+        search_focus_node_.clear();
+    }
 
     // ---- 进入子层后把本层节点居中：取本层节点的包围盒中心对齐到画布中心 ----
     if (center_level_request_ && scene != nullptr) {
@@ -1234,6 +1370,72 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             link_drag_from_input_ = false;
             link_drag_slot_ = 0;
         }
+    } else if (retarget_active_) {
+        // 改已有连线的目标端：固定端是源节点输出口，临时端跟随光标；松手落点决定新目标。
+        retarget_mx_ = io.MousePos.x;
+        retarget_my_ = io.MousePos.y;
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            const auto finish = [&](int dst) {
+                if (dst < 0 || scene == nullptr || retarget_src_ < 0 ||
+                    retarget_src_ >= static_cast<int>(scene->nodes.size())) {
+                    return;
+                }
+                // 源上可能有多条出口都指向原目标：一条时直接改；多条时先挂起，弹菜单挑改哪个。
+                std::vector<std::size_t> matching;
+                for (std::size_t s = 0; s < out_slots_cache[static_cast<std::size_t>(retarget_src_)].size(); ++s) {
+                    const gal::editor::ui_imgui::NodeOutPort& slot =
+                        out_slots_cache[static_cast<std::size_t>(retarget_src_)][s];
+                    const gal::ir::Action& action =
+                        scene->nodes[static_cast<std::size_t>(retarget_src_)].actions[slot.action_index];
+                    std::string target;
+                    if (slot.is_choice) {
+                        if (slot.choice_index < action.choices.size()) {
+                            target = action.choices[slot.choice_index].target_node;
+                        }
+                    } else {
+                        const core::ActionField field =
+                            slot.kind == gal::ir::NodeRefKind::BranchTrue
+                                ? core::ActionField::TrueNode
+                                : slot.kind == gal::ir::NodeRefKind::BranchFalse
+                                      ? core::ActionField::FalseNode
+                                      : core::ActionField::TargetNode;
+                        target = core::action_field_get(action, field);
+                    }
+                    if (target == retarget_old_target_) matching.push_back(s);
+                }
+                if (matching.size() == 1) {
+                    commit_retarget(context, *scene, retarget_src_,
+                                    out_slots_cache[static_cast<std::size_t>(retarget_src_)][matching.front()],
+                                    dst);
+                } else if (matching.size() > 1) {
+                    // 挂起待菜单确认：源上有多个出口都指向原目标，下一帧起在 PopClipRect 后
+                    // 弹菜单让作者挑改哪个出口（菜单里按 retarget_old_target_ 重算出口列表）。
+                    retarget_dst_ = dst;
+                    retarget_menu_pending_ = true;
+                    retarget_menu_opened_ = false;
+                }
+            };
+            const auto drop = hit_port(io.MousePos);
+            int drop_node = std::get<0>(drop);
+            if (drop_node < 0) {
+                // 没落在端口上：退一步看是否落在某个节点本体上（更容易命中）。
+                for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    if (!node_visible(static_cast<std::size_t>(i))) continue;
+                    const auto rect = node_rect(static_cast<std::size_t>(i));
+                    if (io.MousePos.x >= rect.first.x && io.MousePos.x <= rect.second.x &&
+                        io.MousePos.y >= rect.first.y && io.MousePos.y <= rect.second.y) {
+                        drop_node = i;
+                        break;
+                    }
+                }
+            }
+            // 落回源节点自己 / 原目标 = 取消（幂等：目标没变不入历史，这里直接不发起）。
+            if (drop_node >= 0 && drop_node != retarget_src_ &&
+                scene->nodes[static_cast<std::size_t>(drop_node)].id != retarget_old_target_) {
+                finish(drop_node);
+            }
+            retarget_active_ = false;
+        }
     } else if (marquee_active_) {
         // 框选拖拽：只更新终点；松开时按相交规则落选区。
         // 中途按下右键 / 中键（去平移或弹菜单）就取消本次框选，避免残留半截选框。
@@ -1304,7 +1506,58 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             right_press_y_ = io.MousePos.y;
             right_drag_sq_ = 0.0f;
         } else if (has_nodes && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            // ---- 优先级 0：Alt + 点已有连线的目标端（画在目标节点输入口上的箭头）改目标 ----
+            // 用 Alt 消歧：目标箭头与"目标节点输入口"重合，普通点击仍是新建连线（反向拖），
+            // Alt + 点击才是抓起这条已有连线的目标端换目标。固定端落在源节点输出口，
+            // 松手落点决定新目标，写回复用 dispatch_node_link_target（幂等：目标相同不入历史）。
+            if (io.KeyAlt) {
+                const auto port = hit_port(io.MousePos);
+                const int dst = std::get<0>(port);
+                if (std::get<2>(port) && dst >= 0) {
+                    const std::string& target_id =
+                        scene->nodes[static_cast<std::size_t>(dst)].id;
+                    // 收集所有指向该目标的连线尾端（源出口在目标输入口上重合），交给纯函数判命中。
+                    std::vector<gal::editor::ui_imgui::LinkEndpoint> endpoints;
+                    for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
+                        if (!node_visible(i)) continue;
+                        const gal::ir::Node& node = scene->nodes[i];
+                        const std::vector<gal::editor::ui_imgui::NodeOutPort>& slots =
+                            out_slots_cache[i];
+                        for (std::size_t s = 0; s < slots.size(); ++s) {
+                            const gal::ir::Action& action = node.actions[slots[s].action_index];
+                            std::string target;
+                            if (slots[s].is_choice) {
+                                if (slots[s].choice_index < action.choices.size()) {
+                                    target = action.choices[slots[s].choice_index].target_node;
+                                }
+                            } else {
+                                const core::ActionField field =
+                                    slots[s].kind == gal::ir::NodeRefKind::BranchTrue
+                                        ? core::ActionField::TrueNode
+                                        : slots[s].kind == gal::ir::NodeRefKind::BranchFalse
+                                              ? core::ActionField::FalseNode
+                                              : core::ActionField::TargetNode;
+                                target = core::action_field_get(action, field);
+                            }
+                            if (target != target_id) continue;
+                            const ImVec2 p = in_port_pos(static_cast<std::size_t>(dst));
+                            endpoints.push_back({static_cast<int>(i), s, p.x, p.y});
+                        }
+                    }
+                    const auto hit = gal::editor::ui_imgui::find_link_endpoint_hit(
+                        *scene, endpoints, target_id, io.MousePos.x, io.MousePos.y,
+                        kPortHitRadius);
+                    // 自己连自己的连线尾端没有改目标的意义，排除。
+                    if (hit.source >= 0 && hit.source != dst) {
+                        retarget_active_ = true;
+                        retarget_src_ = hit.source;
+                        retarget_old_target_ = target_id;
+                        retarget_grab_slot_ = hit.out_slot;
+                    }
+                }
+            }
             // 端口优先于节点本体：点在端口上就开始连线拖拽，而不是移动 / 选中节点。
+            if (!retarget_active_) {
             const auto port = hit_port(io.MousePos);
             if (std::get<0>(port) >= 0) {
                 link_dragging_ = true;
@@ -1372,6 +1625,7 @@ void NodeGraphPanel::draw(core::AppContext& context) {
                 marquee_end_y_ = io.MousePos.y;
             }
             }
+            } // end if (!retarget_active_)
         }
     }
 
@@ -1520,6 +1774,44 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             }
         }
 
+        // ---- 改目标端拖拽中的临时连线：固定端 = 源节点输出口，落在有效目标上时高亮它 ----
+        if (retarget_active_ && retarget_src_ >= 0 &&
+            retarget_src_ < static_cast<int>(scene->nodes.size())) {
+            const std::size_t src_idx = static_cast<std::size_t>(retarget_src_);
+            const ImVec2 fixed = out_port_pos(src_idx, retarget_grab_slot_);
+            const ImVec2 cursor(retarget_mx_, retarget_my_);
+            const ImU32 drag_color = to_imgui_color(theme.color(gal::ui::ThemeColor::AccentPrimary));
+            const float dx = std::clamp(std::fabs(cursor.x - fixed.x) * 0.5f,
+                                        30.0f * zoom_, 120.0f * zoom_);
+            const ImVec2 c1(fixed.x + dx, fixed.y);
+            const ImVec2 c2(cursor.x - dx, cursor.y);
+            dl->AddBezierCubic(fixed, c1, c2, cursor, drag_color, 2.0f * zoom_);
+            dl->AddCircleFilled(cursor, 3.0f * zoom_, drag_color);
+
+            // 光标落在某个节点上（不是源 / 原目标）→ 高亮它作为新目标。
+            int hover_target = -1;
+            const auto port = hit_port(cursor);
+            if (std::get<0>(port) >= 0) {
+                hover_target = std::get<0>(port);
+            } else {
+                for (int i = static_cast<int>(scene->nodes.size()) - 1; i >= 0; --i) {
+                    if (!node_visible(static_cast<std::size_t>(i))) continue;
+                    const auto rect = node_rect(static_cast<std::size_t>(i));
+                    if (cursor.x >= rect.first.x && cursor.x <= rect.second.x &&
+                        cursor.y >= rect.first.y && cursor.y <= rect.second.y) {
+                        hover_target = i;
+                        break;
+                    }
+                }
+            }
+            const std::string hover_id =
+                hover_target >= 0 ? scene->nodes[static_cast<std::size_t>(hover_target)].id : "";
+            if (hover_target >= 0 && hover_target != retarget_src_ && hover_id != retarget_old_target_) {
+                const auto rect = node_rect(static_cast<std::size_t>(hover_target));
+                dl->AddRect(rect.first, rect.second, drag_color, 8.0f * zoom_, 0, 3.0f * zoom_);
+            }
+        }
+
         // ---- 节点 ----
         const ImU32 text_color = to_imgui_color(theme.color(gal::ui::ThemeColor::TextPrimary));
         const ImU32 text_secondary = to_imgui_color(theme.color(gal::ui::ThemeColor::TextSecondary));
@@ -1593,6 +1885,16 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             dl->AddText(ImGui::GetFont(), font_size * 0.82f,
                         ImVec2(rect.first.x + 10.0f * zoom_, rect.first.y + title_h + 10.0f * zoom_),
                         text_secondary, count_text.c_str());
+
+            // ---- 搜索淡化：查询激活时给未命中节点叠一层背景色遮罩，命中的保持醒目 ----
+            // 叠在节点之上、端口之下：端口热区仍可点，节点内容退到背景里。遮罩用主题画布底色
+            // 半透明，跟随明暗主题（比写死灰色在深色主题下不发闷）。
+            if (search_active && matched_ids.count(node.id) == 0) {
+                const ImU32 dim = (to_imgui_color(theme.color(gal::ui::ThemeColor::BgSurface)) &
+                                   0x00FFFFFFu) |
+                                  (150u << 24); // alpha 150：能看见轮廓但不抢焦点
+                dl->AddRectFilled(rect.first, rect.second, dim, rounding);
+            }
 
             // ---- 端口（画在节点之上的交互热区，不改节点本体绘制）----
             // 输出口：默认色圆点；输入口：小一号的环。悬停 / 拖拽中高亮成强调色。
@@ -1692,6 +1994,58 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             pending_link_.reset(); // 用户点在菜单外：取消
         }
         if (!pending_link_.has_value()) link_menu_opened_ = false;
+    }
+
+    // ---- 改目标端挂起时的出口挑选菜单（在 PopClipRect 之后，避免被画布裁剪）----
+    // 源节点有多个出口都指向原目标时，松手后让作者挑"改哪条出口连向新目标"。
+    // 列表按 retarget_old_target_ 重算（只有仍指向原目标的出口才列出来）。
+    if (scene != nullptr && retarget_menu_pending_) {
+        const int node_count = static_cast<int>(scene->nodes.size());
+        const bool stale = retarget_src_ < 0 || retarget_src_ >= node_count ||
+                           retarget_dst_ < 0 || retarget_dst_ >= node_count;
+        if (stale) {
+            retarget_menu_pending_ = false; // 菜单跨帧存活，节点可能已被删 / 撤销：安静放弃
+        } else if (!retarget_menu_opened_) {
+            ImGui::SetNextWindowPos(ImVec2(retarget_mx_, retarget_my_));
+            ImGui::OpenPopup(kRetargetPopup);
+            retarget_menu_opened_ = true;
+        } else if (ImGui::BeginPopup(kRetargetPopup)) {
+            const std::size_t src_idx = static_cast<std::size_t>(retarget_src_);
+            const std::string new_title = scene->nodes[static_cast<std::size_t>(retarget_dst_)].title;
+            ImGui::TextDisabled("把指向「%s」的连线改到「%s」", retarget_old_target_.c_str(),
+                                new_title.c_str());
+            ImGui::Separator();
+            const std::vector<NodeOutPort>& slots = out_slots(scene->nodes[src_idx]);
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                // 只列当前仍指向原目标的出口，其余出口与新目标无关，不改。
+                const gal::ir::Action& action = scene->nodes[src_idx].actions[slots[s].action_index];
+                std::string cur;
+                if (slots[s].is_choice) {
+                    if (slots[s].choice_index < action.choices.size()) {
+                        cur = action.choices[slots[s].choice_index].target_node;
+                    }
+                } else {
+                    const core::ActionField field =
+                        slots[s].kind == gal::ir::NodeRefKind::BranchTrue
+                            ? core::ActionField::TrueNode
+                            : slots[s].kind == gal::ir::NodeRefKind::BranchFalse
+                                  ? core::ActionField::FalseNode
+                                  : core::ActionField::TargetNode;
+                    cur = core::action_field_get(action, field);
+                }
+                if (cur != retarget_old_target_) continue;
+                const std::string label = out_slot_label(scene->nodes[src_idx], slots[s]);
+                if (ImGui::MenuItem(label.c_str())) {
+                    commit_retarget(context, *scene, retarget_src_, slots[s], retarget_dst_);
+                    ImGui::CloseCurrentPopup();
+                    retarget_menu_pending_ = false;
+                }
+            }
+            ImGui::EndPopup();
+        } else {
+            retarget_menu_pending_ = false; // 用户点在菜单外：取消
+        }
+        if (!retarget_menu_pending_) retarget_menu_opened_ = false;
     }
 
     // ---- 右键弹出菜单（在 PopClipRect 之后，避免被画布裁剪）----

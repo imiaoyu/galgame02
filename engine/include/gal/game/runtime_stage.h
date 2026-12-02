@@ -108,6 +108,15 @@ public:
     // 查不到时自动回退到占位色块（保持静默降级）。
     void set_texture_lookup(TextureLookup lookup);
 
+    // 说话人着色接入点：按对白 speaker（显示名）返回角色色 IM_COL32。
+    // 返回 0 表示"该说话人没有配置颜色"，姓名回退到主题/元素样式色。
+    // 上层（编辑器 / 播放器）注入 find_character_by_name(project, speaker)->color 的解析；
+    // RuntimeStage 不持有 Project，故走回调而非直接查表。
+    using SpeakerColorLookup = std::function<ImU32(const std::string& speaker)>;
+    void set_speaker_color_lookup(SpeakerColorLookup lookup) {
+        speaker_color_lookup_ = std::move(lookup);
+    }
+
     // 配置
     // 功能栏：注入回调后点击按钮会回调；未注入时按钮只画不可点（预览面板用）。
     void set_hud_action_handler(HudActionHandler handler);
@@ -239,6 +248,7 @@ private:
     const gal::ui::UiLayout* ui_layout_ = nullptr; // nullptr = 使用内置默认布局
     std::unordered_map<std::string, ImU32> tints_;
     TextureLookup texture_lookup_;
+    SpeakerColorLookup speaker_color_lookup_; // 说话人角色色（可空，空则姓名走主题色）
 
     float chars_per_second_ = 40.0f;
     bool auto_mode_ = false;
@@ -277,6 +287,7 @@ private:
     // 选项键盘导航与出现动画。
     int keyboard_selected_ = 0;             // 键盘当前高亮选项下标
     double choices_appear_time_ = 0.0;      // 选项组首次出现时间（ImGui::GetTime）
+    float choice_progress_ = 1.0f;          // 选项组淡入进度 0..1（draw 重算，绘制/命中共用）
     double choice_hint_until_ = 0.0;        // 用过上下键后，操作提示显示到此刻（2 秒）
     std::string last_choices_appear_key_;   // 检测新选项组，重置出现动画
 

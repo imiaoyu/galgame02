@@ -16,6 +16,12 @@ std::string label_of(const gal::ir::FieldMeta& field) {
 InspectorPanel::InspectorPanel(ComponentViewProvider* provider, const ui::ExpressionEvaluator& evaluator)
     : provider_(provider), evaluator_(&evaluator) {}
 
+void InspectorPanel::set_resource_context(const gal::ir::Project* project,
+                                          AssetThumbnailLookup thumbnail) {
+    resource_project_ = project;
+    thumbnail_ = std::move(thumbnail);
+}
+
 void InspectorPanel::draw(core::AppContext& context) {
     Ui ui(context.theme);
 
@@ -133,10 +139,28 @@ void InspectorPanel::draw_row(core::AppContext& context, const ui::InspectorRow&
                 }
             }
         }
+    } else if (row.drawer == "asset_ref") {
+        // 资源引用字段：拖拽赋值 + 缩略图预览 + 缺失提示（与剧情编辑/角色面板共用控件）。
+        // 未注入资源上下文时降级为普通文本，保证字段仍可编辑、可撤销。
+        std::string value = row.value.as_string();
+        if (resource_project_ == nullptr) {
+            changed = ImGui::InputText("##value", &value);
+        } else {
+            changed = asset_ref_field(label.c_str(), &value, *resource_project_,
+                                      thumbnail_, "##value");
+        }
+        if (changed) {
+            for (core::EntityId id : context.selection.ids()) {
+                if (core::IEditable* target = provider_->editable_for(id)) {
+                    context.commands.dispatch(std::make_unique<core::SetFieldCommand>(
+                        target, field.name, gal::ir::Value(value)));
+                }
+            }
+        }
     } else if (row.drawer == "text" || row.drawer == "text_multiline" ||
-               row.drawer == "localized_text" || row.drawer == "asset_ref") {
-        // localized_text / asset_ref 的专属 drawer（语言切换、资源拖拽预览）尚未实现，
-        // 先降级到文本输入，保证示例 Demo 的字段全部可编辑、可撤销。
+               row.drawer == "localized_text") {
+        // localized_text 的专属 drawer（语言切换）尚未实现，先降级到文本输入，
+        // 保证示例 Demo 的字段全部可编辑、可撤销。
         std::string value = row.value.as_string();
         if (row.drawer == "text_multiline" || row.drawer == "localized_text") {
             changed = ImGui::InputTextMultiline("##value", &value, ImVec2(-1.0f, 64.0f));

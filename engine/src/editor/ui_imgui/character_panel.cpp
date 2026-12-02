@@ -250,7 +250,8 @@ void CharacterPanel::draw_editor(core::AppContext& context) {
         ImGui::PopID();
     }
 
-    // 立绘：下拉从工程图片资源里选，原子动作选完立刻提交。
+    // 立绘：下拉从工程图片资源里选（快选），下面再给一个资源引用字段（拖拽赋值 +
+    // 缩略图预览 + 缺失提示），两条路都写同一个 c.sprite、都走可撤销命令。
     ui.property_label("立绘");
     {
         ImGui::PushID("sprite");
@@ -258,6 +259,12 @@ void CharacterPanel::draw_editor(core::AppContext& context) {
         std::string after;
         if (sprite_combo("##sprite", &c.sprite, &after)) {
             commit_atomic(index, core::CharacterField::Sprite, before_sprite);
+        }
+        // 资源引用字段（标签留空：字段语义已由上方"立绘"给出）：支持手填 / 从资源
+        // 面板拖拽赋值 / 缩略图预览 / id 填错时变红提示「资源不存在」。
+        const std::string before_ref = c.sprite;
+        if (asset_ref_field("", &c.sprite, *project_, thumbnail_, "##sprite_ref")) {
+            commit_atomic(index, core::CharacterField::Sprite, before_ref);
         }
         ImGui::PopID();
     }

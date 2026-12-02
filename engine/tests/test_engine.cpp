@@ -10,6 +10,7 @@
 #include "gal/editor/core/ui_layout_command.h"
 #include "gal/editor/ui/expression.h"
 #include "gal/editor/ui/inspector_model.h"
+#include "gal/editor/ui_imgui/node_link_edit.h"
 #include "gal/game/game_settings.h"
 #include "gal/game/audio_bus.h"
 #include "gal/game/gallery_store.h"
@@ -2138,8 +2139,434 @@ void test_bgm_crossfade_gain() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// 节点图批量编辑的共享纯函数（node_link_edit.h）：框选命中 / 批量删除引用统计 /
+// 搜索过滤 / 已有连线目标端命中 + 重定位。这些纯函数是画布交互与单测共用的单一真相源，
+// 无头环境锁住它们，画布的框选 / 批量删除 / 搜索 / 拖箭头改目标就有了可靠的判定基础。
+// ---------------------------------------------------------------------------
+
+// 框选命中：节点矩形与选框"相交即选中"（部分压线也算）。
+void test_marquee_hit() {
+    using gal::editor::ui_imgui::marquee_rect_hit;
+    // 节点矩形 (10,10)-(60,60)：与覆盖它的框、压到边的框都算命中。
+    CHECK(marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 0.0f, 0.0f, 100.0f, 100.0f));   // 完全覆盖
+    CHECK(marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 50.0f, 50.0f, 120.0f, 120.0f)); // 压角
+    CHECK(marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 55.0f, 0.0f, 70.0f, 100.0f));   // 压右边
+    CHECK(marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 10.0f, 10.0f, 60.0f, 60.0f));   // 恰好贴合
+    // 完全在框外：x / y 各方向都不相交。
+    CHECK(!marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 70.0f, 0.0f, 120.0f, 100.0f));
+    CHECK(!marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 0.0f, 70.0f, 100.0f, 120.0f));
+    CHECK(!marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 0.0f, 0.0f, 5.0f, 5.0f));
+
+    // 矩形结构体重载：与两点版本同口径（画布传 node_rect 的 mn/mx，单测传字面量）。
+    struct Rect { float x, y, w, h; };
+    const Rect node{10.0f, 10.0f, 50.0f, 50.0f}; // (10,10)-(60,60)
+    CHECK(marquee_rect_hit(node, 0.0f, 0.0f, 100.0f, 100.0f));
+    CHECK(!marquee_rect_hit(node, 70.0f, 70.0f, 120.0f, 120.0f));
+
+    // 退化框（起点 == 终点，即"点击空白"）：只命中恰好压在该点上的节点，
+    // 画布据此区分"点击清空选区"与"框选落选区"。
+    CHECK(marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 30.0f, 30.0f, 30.0f, 30.0f));
+    CHECK(!marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 70.0f, 30.0f, 70.0f, 30.0f));
+}
+
+// 批量删除引用统计：待删集合之外、仍留在场景里的节点指向这批节点的引用条数。
+// 示例工程的引用图：node_01→node_02、node_02 选项→{node_03,node_04}、
+// node_04 条件→{node_05,node_06}。每个场景块用一份全新副本，避免前一块的改动污染后一块。
+void test_batch_delete_ref_count() {
+    using gal::editor::ui_imgui::count_dangling_refs_to_set;
+    const auto base_scene = [] { return gal::ir::make_sample_project().scenes.front(); };
+
+    // ---- 基础图（不加任何改动）----
+    {
+        gal::ir::Scene scene = base_scene();
+        CHECK(scene.nodes.size() == 6);
+        // node_03 被引用 1 次（node_02 的选项）。单独删 node_03：1 处悬空。
+        CHECK(count_dangling_refs_to_set(scene, {2}) == 1);
+        // 删一个没人指向的节点：0 处悬空（画布据此跳过确认框直接删）。
+        CHECK(count_dangling_refs_to_set(scene, {0}) == 0);
+        // 删 node_04：node_02 对它的选项仍悬空（node_02 留下）= 1。
+        CHECK(count_dangling_refs_to_set(scene, {3}) == 1);
+        // 删 node_02：node_01→node_02 这条跳转悬空（node_01 留下）= 1。
+        CHECK(count_dangling_refs_to_set(scene, {1}) == 1);
+    }
+
+    // ---- 引用者自己也在待删集合里：它随批次一起消失，不产生悬空引用 ----
+    {
+        gal::ir::Scene scene = base_scene();
+        // 删 node_03 + node_04：node_02 留下，它对 node_03 和 node_04 的两个选项都悬空 = 2；
+        // node_04 对 node_05/06 的条件随 node_04 一起消失，不产生悬空。
+        CHECK(count_dangling_refs_to_set(scene, {2, 3}) == 2);
+        // 删 node_02 + node_03：node_01→node_02 悬空（node_01 留下）；node_02→node_03
+        // 两者都被删，不算悬空。共 1。
+        CHECK(count_dangling_refs_to_set(scene, {1, 2}) == 1);
+    }
+
+    // ---- 被删节点之间的互相引用不算悬空 ----
+    {
+        gal::ir::Scene scene = base_scene();
+        // node_03 加一条指向 node_05 的跳转：node_03 / node_05 一起删时，node_02 的选项→
+        // node_03（node_02 留下）悬空，node_03→node_05 这条跳转的引用者 node_03 也被删，
+        // 但 node_05 留下 -> 同样悬空。两条都算 = 2（内部互相引用只在"引用者也被删"时才不计）。
+        gal::ir::Action jump;
+        jump.type = gal::ir::ActionType::Jump;
+        jump.target_node = "node_05";
+        scene.nodes[2].actions.push_back(jump);
+        CHECK(count_dangling_refs_to_set(scene, {2, 4}) == 2);
+        // 只删 node_05：node_03 的这条跳转 + node_04 的条件真分支都悬空 = 2。
+        CHECK(count_dangling_refs_to_set(scene, {4}) == 2);
+    }
+
+    // ---- 多个外部引用者指向多个待删节点：逐条累加（确认框的 M 数）----
+    {
+        gal::ir::Scene scene = base_scene();
+        gal::ir::Node extra;
+        extra.id = "node_extra";
+        gal::ir::Action j1;
+        j1.type = gal::ir::ActionType::Jump;
+        j1.target_node = "node_03";
+        gal::ir::Action cond;
+        cond.type = gal::ir::ActionType::Condition;
+        cond.true_node = "node_05";
+        extra.actions.push_back(j1);
+        extra.actions.push_back(cond);
+        scene.nodes.push_back(extra); // 现在是下标 6
+        // 删 node_03 / node_05：node_02 选项→node_03、extra 跳转→node_03、
+        // extra 真分支→node_05、node_04 真分支→node_05，四条全部悬空 = 4。
+        CHECK(count_dangling_refs_to_set(scene, {2, 4}) == 4);
+    }
+
+    // ---- 越界下标安全忽略：不崩、不误统计 ----
+    {
+        gal::ir::Scene scene = base_scene();
+        CHECK(count_dangling_refs_to_set(scene, {99}) == 0);
+        CHECK(count_dangling_refs_to_set(scene, {}) == 0);
+        CHECK(count_dangling_refs_to_set(scene, {2, 2, 99}) == 1); // 去重 + 忽略越界
+    }
+}
+
+// 搜索过滤：节点的 title 或 id 命中查询串（大小写不敏感，复用 contains_case_insensitive）。
+void test_search_filter() {
+    using gal::editor::ui_imgui::node_matches_query;
+    gal::ir::Node node;
+    node.id = "node_03";
+    node.title = "约定的余温";
+
+    // 空查询 = 全部匹配（画布不淡化任何节点）。
+    CHECK(node_matches_query(node, ""));
+    // title 命中：完整 / 片段 / 单字。
+    CHECK(node_matches_query(node, "约定的余温"));
+    CHECK(node_matches_query(node, "余温"));
+    CHECK(node_matches_query(node, "约定"));
+    // id 命中：title 不含 "node_03"，但 id 含。
+    CHECK(node_matches_query(node, "node_03"));
+    CHECK(node_matches_query(node, "03"));
+    // 大小写不敏感：id 里的字母按 ASCII 折叠。
+    CHECK(node_matches_query(node, "NODE_03"));
+    CHECK(node_matches_query(node, "Node"));
+    // 不命中：title 与 id 都不含该串。
+    CHECK(!node_matches_query(node, "樱花"));
+    CHECK(!node_matches_query(node, "node_99"));
+    CHECK(!node_matches_query(node, "zzz"));
+
+    // 空标题节点只按 id 匹配；空 id 节点只按 title 匹配。
+    gal::ir::Node id_only;
+    id_only.id = "node_09";
+    CHECK(node_matches_query(id_only, "node_09"));
+    CHECK(!node_matches_query(id_only, "标题"));
+    gal::ir::Node title_only;
+    title_only.title = "终章";
+    CHECK(node_matches_query(title_only, "终章"));
+    CHECK(!node_matches_query(title_only, "node"));
+}
+
+// 已有连线目标端命中 + 改目标重定位：拖箭头换目标，语义与新建连线一致（幂等、可撤销）。
+void test_link_endpoint_retarget() {
+    using namespace gal::editor::core;
+    using gal::editor::ui_imgui::find_link_endpoint_hit;
+    using gal::editor::ui_imgui::LinkEndpoint;
+    using gal::editor::ui_imgui::out_slots;
+
+    // 自造一个最小场景，明确知道谁指向谁：n1 --Jump--> n2，n2 --Jump--> n3。
+    gal::ir::Scene scene;
+    scene.id = "main";
+    const auto make_jump = [](const char* id, const char* target) {
+        gal::ir::Node node;
+        node.id = id;
+        gal::ir::Action jump;
+        jump.type = gal::ir::ActionType::Jump;
+        jump.target_node = target;
+        node.actions.push_back(jump);
+        return node;
+    };
+    scene.nodes.push_back(make_jump("n1", "n2"));
+    scene.nodes.push_back(make_jump("n2", "n3"));
+    scene.nodes.push_back(make_jump("n3", "")); // n3 出口目标为空（悬空）
+    CHECK(out_slots(scene.nodes[0]).size() == 1);
+    CommandBus bus;
+
+    // 端口几何（与画布 out_port_pos / in_port_pos 同一公式，测试用同一算式取落点）：
+    // 节点宽 200 高 64，标题栏 24；出口在右边按出口数均分，入口在左边垂直居中。
+    // 用一个两成员点结构即可，不必依赖 ImGui 的 ImVec2。
+    struct Pt { float x, y; };
+    constexpr float kH = 64.0f; // 入口纵向居中：只用到节点高度，宽/标题栏不参与命中落点
+    const auto in_port = [&] { return Pt{0.0f, kH * 0.5f}; };
+
+    // n1(i=0) 的 Jump 出口连向 n2(i=1)：尾端落在 n2 的输入口。
+    std::vector<LinkEndpoint> endpoints;
+    const Pt dst_in = in_port();
+    endpoints.push_back({0, 0, dst_in.x, dst_in.y});
+
+    // 命中：点在尾端半径内 -> 返回 (源=0, 出口=0)。
+    const auto hit = find_link_endpoint_hit(scene, endpoints, "n2", dst_in.x, dst_in.y, 11.0f);
+    CHECK(hit.source == 0);
+    CHECK(hit.out_slot == 0);
+    // 半径外不命中。
+    CHECK(find_link_endpoint_hit(scene, endpoints, "n2", dst_in.x + 50.0f, dst_in.y, 11.0f)
+              .source == -1);
+    // 空目标串安全返回无命中。
+    CHECK(find_link_endpoint_hit(scene, endpoints, "", dst_in.x, dst_in.y, 11.0f).source == -1);
+    // 目标串对不上（这条连线不指向 n3）不命中。
+    CHECK(find_link_endpoint_hit(scene, endpoints, "n3", dst_in.x, dst_in.y, 11.0f).source == -1);
+
+    // 拖尾端改目标：n1 的 Jump 从 n2 改连到 n3。
+    const auto slot = out_slots(scene.nodes[0]).front();
+    CHECK(dispatch_node_link_target(bus, &scene, "n1", slot, "n3"));
+    CHECK(scene.nodes[0].actions[0].target_node == "n3");
+    CHECK(bus.history_size() == 1);
+    // 幂等：再连到同一个目标不入历史（目标相同 -> false）。
+    CHECK(!dispatch_node_link_target(bus, &scene, "n1", slot, "n3"));
+    CHECK(bus.history_size() == 1);
+    // 撤销精确回到旧目标 n2。
+    CHECK(bus.undo());
+    CHECK(scene.nodes[0].actions[0].target_node == "n2");
+    // 连回自己 / 空目标：安全失败，不入历史。
+    CHECK(!dispatch_node_link_target(bus, &scene, "n1", slot, "n1"));
+    CHECK(!dispatch_node_link_target(bus, &scene, "n1", slot, ""));
+    CHECK(bus.history_size() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// 运行时 UI 层三个健壮性修复的纯函数断言（几何进 gal_core，运行时/命中/预览共用）：
+//   1. stage_scale：720p 基准线性缩放的下限，极小窗不再把 padding/radius 压垮。
+//   2. UiVariant：扁平/经典由数据显式声明，渲染层不再用 radius/border 反推。
+//   3. choice/hud/rail 命中框纯函数：命中不再依赖绘制顺序的副作用累积。
+// ---------------------------------------------------------------------------
+
+// ① stage_scale：正常分辨率零回归，极小窗有缩放基准下限。
+void test_ui_stage_scale_floor() {
+    namespace ui = gal::ui;
+    // 720p 系数 1.0、1080p 系数 1.5，与旧线性缩放逐像素一致（零回归）。
+    CHECK(std::fabs(ui::stage_scale(43.0f, 720.0f) - 43.0f) <= 1e-3f);
+    CHECK(std::fabs(ui::stage_scale(8.0f, 1080.0f) - 12.0f) <= 1e-3f);
+    CHECK(std::fabs(ui::stage_scale(0.0f, 1080.0f) - 0.0f) <= 1e-3f);
+    // 下限之上仍是线性。
+    CHECK(std::fabs(ui::stage_scale(10.0f, 600.0f) - 10.0f * (600.0f / 720.0f)) <= 1e-3f);
+    // 极小窗：缩放基准夹到 480p，系数不再随 stage_h 继续往下走。
+    CHECK(ui::kMinStageScaleHeight == 480.0f);
+    const float floor_factor = 480.0f / 720.0f;
+    CHECK(std::fabs(ui::stage_scale(43.0f, 480.0f) - 43.0f * floor_factor) <= 1e-3f);
+    CHECK(std::fabs(ui::stage_scale(43.0f, 240.0f) - 43.0f * floor_factor) <= 1e-3f);
+    CHECK(std::fabs(ui::stage_scale(43.0f, 100.0f) - 43.0f * floor_factor) <= 1e-3f);
+    CHECK(ui::stage_scale(43.0f, 100.0f) > 0.0f); // 永远不会压到 0
+    // 派生几何跟着下限走：极小窗里按钮仍有可点的高度（不会被压成一团）。
+    const ui::UiLayout layout = ui::UiLayout::default_layout();
+    const ui::UiElement& choices = layout.element_or_default(ui::ui_ids::kChoiceList);
+    const ui::PixelRect tiny = ui::choice_item_rect(choices, 854.0f, 240.0f, 0, 3);
+    CHECK(tiny.h >= ui::scale_px(choices.item_height, 480.0f) - 1e-3f);
+    CHECK(tiny.h > 20.0f);
+}
+
+// ② UiVariant：是否扁平由数据声明；默认 Flat 让两套预设行为不变，JSON 向后兼容。
+void test_ui_variant_field() {
+    namespace ui = gal::ui;
+    using ui::UiVariant;
+    // 名字往返，未知字符串归默认外观。
+    CHECK(std::string(ui::variant_name(UiVariant::Default)) == "default");
+    CHECK(std::string(ui::variant_name(UiVariant::Flat)) == "flat");
+    CHECK(ui::variant_from_name("default") == UiVariant::Default);
+    CHECK(ui::variant_from_name("flat") == UiVariant::Flat);
+    CHECK(ui::variant_from_name("summer_pockets") == UiVariant::Flat);
+    CHECK(ui::is_flat(UiVariant::Flat) && !ui::is_flat(UiVariant::Default));
+    // 默认值 = Flat：老工程缺字段 / Summer Pockets 套装外观不变（零回归）。
+    CHECK(ui::UiStyle{}.variant == UiVariant::Flat);
+    const ui::UiLayout sp = ui::UiLayout::default_layout();
+    CHECK(sp.element_or_default(ui::ui_ids::kDialogueBox).style.variant == UiVariant::Flat);
+    CHECK(sp.element_or_default(ui::ui_ids::kChoiceList).style.variant == UiVariant::Flat);
+    CHECK(sp.element_or_default(ui::ui_ids::kHudQuickbar).style.variant == UiVariant::Flat);
+    // 经典套装显式声明 Default：渲染层不再靠 radius/border 数值反推。
+    const ui::UiLayout classic = ui::UiLayout::preset_layout("classic");
+    CHECK(classic.element_or_default(ui::ui_ids::kDialogueBox).style.variant ==
+          UiVariant::Default);
+    CHECK(classic.element_or_default(ui::ui_ids::kChoiceList).style.variant ==
+          UiVariant::Default);
+    // 作者手动改成 Default 的元素要能原样往返（这是"加第三种套装"时的数据基础）。
+    ui::UiLayout authored = sp;
+    authored.find(ui::ui_ids::kChoiceList)->style.variant = UiVariant::Default;
+    const std::string json = authored.to_json();
+    CHECK(json.find("\"variant\"") != std::string::npos);
+    ui::UiLayout round;
+    std::string err;
+    CHECK(round.from_json(json, &err));
+    CHECK(err.empty());
+    CHECK(round.find(ui::ui_ids::kChoiceList)->style.variant == UiVariant::Default);
+    // Flat 是默认，省噪声不落盘，但读回仍是 Flat（语义无损）。
+    ui::UiLayout round_flat;
+    CHECK(round_flat.from_json(sp.to_json(), &err));
+    CHECK(round_flat.find(ui::ui_ids::kChoiceList)->style.variant == UiVariant::Flat);
+    CHECK(!round_flat.to_json().empty());
+    // 老工程 JSON 没有该字段 -> 取默认 Flat，不报错。
+    ui::UiLayout legacy;
+    CHECK(legacy.from_json("{\"version\":2,\"name\":\"x\",\"elements\":[],\"screens\":[]}",
+                           &err));
+    CHECK(legacy.element_or_default(ui::ui_ids::kDialogueBox).style.variant ==
+          UiVariant::Flat);
+    // clamp 收敛：非法枚举值（手改 JSON / 未来扩展）被拉回合法两档，渲染层不踩空。
+    ui::UiLayout clamped = sp;
+    clamped.find(ui::ui_ids::kChoiceList)->style.variant = static_cast<UiVariant>(77);
+    clamped.clamp();
+    CHECK(clamped.find(ui::ui_ids::kChoiceList)->style.variant == UiVariant::Flat);
+    // ensure_defaults 补齐缺失元素时带默认 variant。
+    ui::UiLayout pruned = sp;
+    pruned.elements.erase(pruned.elements.begin());
+    pruned.ensure_defaults();
+    CHECK(pruned.element_or_default(ui::ui_ids::kDialogueBox).style.variant ==
+          UiVariant::Flat);
+}
+
+// ③ 命中框纯函数：几何与 choice_item_rect / hud_button_rect / rail_button_rect 同源。
+void test_ui_hit_rects_pure() {
+    namespace ui = gal::ui;
+    auto near = [](float a, float b) { return std::fabs(a - b) <= 1e-3f; };
+    auto same = [&](const ui::PixelRect& a, const ui::PixelRect& b) {
+        return near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h);
+    };
+    const ui::UiLayout layout = ui::UiLayout::default_layout();
+    const float sw = 1280.0f, sh = 720.0f;
+
+    // 选项命中框：含 rise 偏移的最终矩形（运行时命中 = 绘制矩形）。
+    {
+        const ui::UiElement& list = layout.element_or_default(ui::ui_ids::kChoiceList);
+        const std::vector<ui::PixelRect> hits = ui::choice_hit_rects(list, sw, sh, 3, 6.0f);
+        CHECK(hits.size() == 3);
+        for (int i = 0; i < 3; ++i) {
+            const ui::PixelRect item = ui::choice_item_rect(list, sw, sh, i, 3);
+            CHECK(near(hits[i].x, item.x) && near(hits[i].w, item.w) &&
+                  near(hits[i].h, item.h));
+            CHECK(near(hits[i].y, item.y + 6.0f)); // rise 作用在 y 上
+        }
+        // grow=Up：第 0 项贴 list 底边，第 1 项在其上方一个 item_gap。
+        CHECK(near(hits[1].bottom(), hits[0].y - ui::scale_px(list.item_gap, sh)));
+        // rise=0 时命中矩形与静态几何完全一致（命中就是最终绘制矩形）。
+        for (int i = 0; i < 3; ++i) {
+            CHECK(same(ui::choice_hit_rects(list, sw, sh, 3, 0.0f)[i],
+                       ui::choice_item_rect(list, sw, sh, i, 3)));
+        }
+        // count<=0 / 负 rise 安全（返回空，绝不崩）。
+        CHECK(ui::choice_hit_rects(list, sw, sh, 0, 6.0f).empty());
+        CHECK(ui::choice_hit_rects(list, sw, sh, -1, 0.0f).empty());
+        CHECK(ui::choice_hit_rects(list, sw, sh, 2, -3.0f).size() == 2);
+    }
+    // 功能栏命中框：数量与 hud_button_count 一致，几何与 hud_button_rect 逐项一致。
+    {
+        const ui::UiElement& bar = layout.element_or_default(ui::ui_ids::kHudQuickbar);
+        const int count = ui::hud_button_count(layout);
+        CHECK(count == 12);
+        const std::vector<ui::PixelRect> hits = ui::hud_hit_rects(bar, sw, sh, count);
+        CHECK(hits.size() == static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            CHECK(same(hits[i], ui::hud_button_rect(bar, sw, sh, i, count)));
+            CHECK(hits[i].w > 0.0f && hits[i].h > 0.0f);
+        }
+        // 空集合安全。
+        CHECK(ui::hud_hit_rects(bar, sw, sh, 0).empty());
+        CHECK(ui::hud_hit_rects(bar, sw, sh, -3).empty());
+    }
+    // 右侧竖排快捷列：固定 4 项，几何与 rail_button_rect 一致、纵向首尾相接。
+    {
+        const ui::UiElement& rail = layout.element_or_default(ui::ui_ids::kHudRail);
+        const std::vector<ui::PixelRect> hits = ui::rail_hit_rects(rail, sw, sh);
+        CHECK(hits.size() == static_cast<std::size_t>(ui::rail_button_count()));
+        CHECK(hits.size() == 4);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(same(hits[i], ui::rail_button_rect(rail, sw, sh, i, 4)));
+            CHECK(hits[i].w > 0.0f && hits[i].h > 0.0f);
+        }
+        for (int i = 0; i + 1 < 4; ++i) {
+            CHECK(near(hits[i + 1].y, hits[i].bottom())); // 纵向不重叠、不留缝
+        }
+        // 极小窗：命中格子仍用下限基准，保持可点高度。
+        const std::vector<ui::PixelRect> tiny = ui::rail_hit_rects(rail, 854.0f, 240.0f);
+        for (const ui::PixelRect& rect : tiny) {
+            CHECK(rect.h > 10.0f);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// test_asset_drawer_*：资源引用字段（asset_ref，见 widgets_asset）的纯逻辑部分。
+// 只覆盖不碰 ImGui / GL 的查询与判定函数，可在无窗口环境（gal_core）下运行。
+// ---------------------------------------------------------------------------
+
+#include "gal/editor/ui_imgui/widgets_asset.h"
+
+namespace {
+
+// 缺失检测：这是资源字段红字提示「资源不存在」的判定依据。
+//   - 已注册 id 能查到，返回的正是该条目（id / path / type 一致）；
+//   - 乱填的 id 查不到 -> 缺失（字段应变红并提示）；
+//   - 大小写敏感（资源 id 是稳定标识，不做强转）；
+//   - 空 id 视为「尚未设置」，不算缺失。
+void test_asset_drawer_find_resource() {
+    using gal::editor::ui_imgui::find_resource;
+    const gal::ir::Project project = gal::ir::make_sample_project();
+    CHECK(!project.resources.empty());
+    if (project.resources.empty()) return; // 防御：样例工程没资源就跳过剩余断言
+
+    // 已注册的图片资源 / 音频资源都能查到，字段类型原样带回（音频显示音符、图片显示缩略图）。
+    const gal::ir::Resource* image = find_resource(project, "bg_rooftop");
+    CHECK(image != nullptr);
+    if (image != nullptr) {
+        CHECK(image->type == "image");
+        CHECK(image->path == "Background image/seitokai_hiru.jpg");
+    }
+    const gal::ir::Resource* audio = find_resource(project, "bgm_main");
+    CHECK(audio != nullptr);
+    if (audio != nullptr) CHECK(audio->type == "audio");
+
+    // 乱填 / 大小写不符 / 空 id：均判定为「不在资源表」，从而触发缺失提示（空 id 除外）。
+    CHECK(find_resource(project, "bg_does_not_exist") == nullptr);
+    CHECK(find_resource(project, "BG_ROOFTOP") == nullptr);
+    CHECK(find_resource(project, "") == nullptr);
+}
+
+// 缩略图降级语义：AssetThumbnail 的 gl_texture==0 表示「没有可用纹理」，
+// 控件据此回退占位色块（音频则显示音符占位），绝不能报错或崩溃。
+// 这里不依赖 GL 上下文，只验证 valid() 的判定边界。
+void test_asset_drawer_thumbnail_fallback() {
+    using gal::editor::ui_imgui::AssetThumbnail;
+
+    const AssetThumbnail empty; // 默认构造 = 无纹理（查不到 / 未注册 / 解码失败）
+    CHECK(!empty.valid());
+    CHECK(empty.gl_texture == 0);
+
+    AssetThumbnail real;
+    real.gl_texture = 7;
+    real.width = 128;
+    real.height = 64;
+    CHECK(real.valid());
+}
+
+} // namespace
+
 int main() {
+    test_asset_drawer_find_resource();
+    test_asset_drawer_thumbnail_fallback();
     test_bgm_crossfade_gain();
+    test_marquee_hit();
+    test_batch_delete_ref_count();
+    test_search_filter();
+    test_link_endpoint_retarget();
     test_remove_nodes_command_batch_undo();
     test_move_nodes_command_atomic_undo();
     test_runner_basic();
@@ -2172,6 +2599,9 @@ int main() {
     test_hud_config();
     test_scene_entry_command_undo();
     test_scene_title_and_entry_scene_and_language();
+    test_ui_stage_scale_floor();
+    test_ui_variant_field();
+    test_ui_hit_rects_pure();
     std::printf("引擎闭环测试：%d 项断言，%d 项失败\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

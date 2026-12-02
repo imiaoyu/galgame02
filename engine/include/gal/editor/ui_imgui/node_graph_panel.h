@@ -159,6 +159,33 @@ private:
     // 在 PopClipRect 之后弹小菜单让作者挑"连到哪个口"。见 node_link_edit.h 的 PendingLink。
     std::optional<PendingLink> pending_link_;
     bool link_menu_opened_ = false; // 本帧已 OpenPopup，下一帧起 BeginPopup 才有效
+
+    // ---- 搜索过滤 ----
+    // 工具条搜索框：按 title / id 过滤当前层节点。命中的节点照常显示，未命中的淡化
+    // （画布叠一层半透明遮罩）；回车在命中的节点间循环聚焦居中。纯 UI 状态，不进 IR。
+    std::string search_query_;
+    bool search_focus_ = false;     // 画布要跳到某个命中节点（focus + 选中）一次
+    std::string search_focus_node_; // 待聚焦的命中节点 id，处理完清空
+    std::size_t search_match_count_ = 0; // 当前查询下的命中节点数（工具条展示 + 回车循环用）
+    std::size_t search_index_ = 0;       // 回车循环到第几个命中节点
+    std::size_t search_query_hash_ = 0;  // 查询串简单哈希：变了就把循环游标归零
+
+    // ---- 改已有连线的目标端（拖箭头换目标）----
+    // 按住已有连线的尾端（画在目标节点输入口上的箭头）拖动时激活。固定端落在源节点
+    // 的输出口，松手落点决定新目标；写回复用 dispatch_node_link_target（幂等：目标相同
+    // 不入历史）。old_target_ 记住原目标：同一源可能有多个出口都指向它，松手时只让作者
+    // 在"这些出口"里挑改哪个。
+    bool retarget_active_ = false;
+    int retarget_src_ = -1;         // 被改连线的源节点下标
+    std::string retarget_old_target_; // 连线原来的目标节点 id（决定松手后列哪些出口）
+    std::size_t retarget_grab_slot_ = 0; // 被抓起的那条出口（临时线的固定端落在它的输出口）
+    float retarget_mx_ = 0.0f;      // 跟随光标的临时端点（屏幕坐标）
+    float retarget_my_ = 0.0f;
+    bool retarget_menu_opened_ = false; // 本帧已 OpenPopup，下一帧起 BeginPopup 才有效
+    // 松手落在目标上、且源节点有多个出口都指向原目标时挂起：弹菜单让作者挑改哪个出口。
+    // 两个出口指向不同目标时只有这一个是原目标的，直接改、不弹菜单。
+    bool retarget_menu_pending_ = false;
+    int retarget_dst_ = -1;         // 挂起改目标的落点节点下标（配合 retarget_menu_pending_）
 };
 
 } // namespace gal::editor::ui_imgui

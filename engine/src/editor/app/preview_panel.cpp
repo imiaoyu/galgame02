@@ -1,6 +1,8 @@
 #include "gal/editor/app/preview_panel.h"
 
 #include "gal/editor/core/scene_ops.h"
+#include "gal/ui/theme.h"           // Theme::parse_color：解析角色 color 字符串
+#include "gal/util/color_util.h"    // theme_to_imcol32：角色色 -> IM_COL32
 
 #include "imgui.h"
 
@@ -19,6 +21,16 @@ PreviewPanel::PreviewPanel(ir::Project* project, game::ResourceManager* resource
         const game::TextureInfo* info = textures_->load(path);
         if (info == nullptr || !info->valid()) return {};
         return game::StageTexture{info->gl_texture, info->width, info->height};
+    });
+    // 说话人着色与游戏模式一致：按 speaker 查角色表取 color，预览即实机。
+    stage_.set_speaker_color_lookup([this](const std::string& speaker) -> ImU32 {
+        if (project_ == nullptr) return 0;
+        const ir::Character* ch = ir::find_character_by_name(*project_, speaker);
+        if (ch == nullptr || ch->color.empty()) return 0;
+        bool ok = false;
+        const std::uint32_t rgba = gal::ui::Theme::parse_color(ch->color, &ok);
+        if (!ok) return 0;
+        return gal::util::theme_to_imcol32(rgba);
     });
     stage_.set_chars_per_second(160.0f); // 预览打字比游玩快，避免等逐字
     // 与游戏模式共用同一份界面布局，避免"预览好看、实机跑偏"。

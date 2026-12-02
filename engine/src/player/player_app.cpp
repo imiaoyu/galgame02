@@ -10,6 +10,8 @@
 #include "gal/game/rain_particle.h"
 #include "gal/game/ui_kit.h"
 #include "gal/util/path_util.h"      // asset_root_for_project: 按工程目录定位 assets/
+#include "gal/util/color_util.h"     // theme_to_imcol32：角色色 #RRGGBB -> IM_COL32
+#include "gal/ui/theme.h"            // Theme::parse_color：解析角色 color 字符串
 
 #include "min_png.h"                 // png::write_png：--screenshot 把 GL framebuffer 存 PNG
 
@@ -181,6 +183,17 @@ bool PlayerApp::initialize(const std::string& project_path) {
             return {};
         }
         return game::StageTexture{info->gl_texture, info->width, info->height};
+    });
+
+    // 说话人着色：按对白 speaker（显示名）查角色表取 color。查不到 / 未配色返回 0，
+    // RuntimeStage 回退到姓名框主题色。与编辑器预览、独立播放器两端观感一致。
+    stage_.set_speaker_color_lookup([this](const std::string& speaker) -> ImU32 {
+        const ir::Character* ch = ir::find_character_by_name(project_, speaker);
+        if (ch == nullptr || ch->color.empty()) return 0;
+        bool ok = false;
+        const std::uint32_t rgba = ui::Theme::parse_color(ch->color, &ok);
+        if (!ok) return 0;
+        return gal::util::theme_to_imcol32(rgba);
     });
 
     audio_.init();

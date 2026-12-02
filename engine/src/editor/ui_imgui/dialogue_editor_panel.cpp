@@ -249,6 +249,21 @@ bool DialogueEditorPanel::draw_action(core::AppContext& context, gal::ir::Scene&
         const std::string before = *value;
         if (fixed_combo(uid(id), items, count, value)) commit(field, before, value);
     };
+    // 资源引用字段（背景/立绘/音频的 resource_id）：拖拽赋值 + 缩略图 + 缺失提示。
+    // asset_ref_field 自绘标签（不在此处再 property_label，避免双重标签）。
+    // 它返回 true 只发生在「拖拽赋值」或「失焦编辑」那一帧，按 before/after 直接 commit
+    // 一次即可，无需文本输入那样的 pending 缓冲。
+    // 注意：不能用 uid() 取 id——它返回的是共享的 id_buf，多次调用会互相覆盖；
+    // 这里在本地拼一个稳定 id 串。
+    const auto row_asset = [&](const char* label, const char* id, core::ActionField field,
+                               std::string* value) {
+        const std::string before = *value;
+        const std::string field_id =
+            std::string("##") + id + "_" + std::to_string(index);
+        if (asset_ref_field(label, value, *project_, thumbnail_, field_id.c_str())) {
+            commit(field, before, value);
+        }
+    };
 
     // 说话人下拉：候选来自工程角色表（Project::characters）的显示名，选中即写入 speaker。
     // speaker 存的是显示名（运行时直接当姓名渲染），因此这里写 name 而不是 id，语义不变。
@@ -392,15 +407,15 @@ bool DialogueEditorPanel::draw_action(core::AppContext& context, gal::ir::Scene&
             break;
 
         case gal::ir::ActionType::Background:
-            row_text("背景资源 id", "resource_id", core::ActionField::ResourceId,
-                     &action.resource_id);
+            row_asset("背景资源 id", "resource_id", core::ActionField::ResourceId,
+                      &action.resource_id);
             break;
 
         case gal::ir::ActionType::Sprite: {
             static const char* const kSlots[] = {"left", "center", "right"};
             row_combo("槽位", "slot", kSlots, 3, core::ActionField::Slot, &action.slot);
-            row_text("立绘资源 id", "resource_id", core::ActionField::ResourceId,
-                     &action.resource_id);
+            row_asset("立绘资源 id", "resource_id", core::ActionField::ResourceId,
+                      &action.resource_id);
             row_number("淡入淡出 (ms)", "fade_ms", core::NumberField::FadeMs, &action.fade_ms,
                        "0 = 瞬时切换；>0 时运行时做 crossfade（表情差分靠它）");
             break;
@@ -412,8 +427,8 @@ bool DialogueEditorPanel::draw_action(core::AppContext& context, gal::ir::Scene&
             row_combo("通道", "audio_channel", kChannels, 3, core::ActionField::AudioChannel,
                       &action.audio_channel);
             row_combo("操作", "audio_op", kOps, 3, core::ActionField::AudioOp, &action.audio_op);
-            row_text("音频资源 id", "resource_id", core::ActionField::ResourceId,
-                     &action.resource_id);
+            row_asset("音频资源 id", "resource_id", core::ActionField::ResourceId,
+                      &action.resource_id);
             break;
         }
 

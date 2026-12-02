@@ -28,6 +28,7 @@
 
 #include "gal/ui/theme.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -84,6 +85,21 @@ enum class UiTextAlign { Left, Center, Right };
 // 列表生长方向：选项组默认向上（贴着对话框上沿堆叠）。
 enum class UiGrow { Down, Up };
 
+// 视觉套装（variant）：让「是否走扁平渲染分支」由数据显式声明，
+// 而不是让渲染层用 radius/border 的缺失反推作者意图。
+//   Default  经典胶囊风：底板画投影 / 高光 / 描边，控件带圆角。
+//   Flat     Summer Pockets 风：无底板投影，选项走绶带、功能栏走裸图标排布。
+// 默认值取 Flat：老工程 JSON 没有这个字段时读回 Flat，与引入该字段前的
+// Summer Pockets 默认外观逐像素等价（零回归）。
+enum class UiVariant { Default, Flat };
+
+const char* variant_name(UiVariant variant);
+// 未知字符串返回 UiVariant::Flat（与缺字段同义：保持历史默认外观）。
+UiVariant variant_from_name(std::string_view name);
+
+// UiStyle 是否走扁平分支。统一从这里判，渲染层不再各自比较 radius/border。
+inline bool is_flat(UiVariant variant) { return variant == UiVariant::Flat; }
+
 const char* anchor_name(UiAnchor anchor);
 const char* text_align_name(UiTextAlign align);
 const char* grow_name(UiGrow grow);
@@ -116,6 +132,10 @@ struct UiStyle {
     float padding_x = 0.0f;   // 720p 基准像素
     float padding_y = 0.0f;
     float opacity = 1.0f;     // 0..1，整体透明度
+
+    // 视觉套装：扁平（Summer Pockets）还是经典（胶囊投影/描边）。
+    // 由数据显式声明，渲染层据此分支，不再用 radius/border 的数值反推。
+    UiVariant variant = UiVariant::Flat;
 
     // ---- 九宫格贴图底板（作者主动填 image 才生效，默认走纯色/渐变路径）----
     // 资源名（工程资源表里的 id，如 "ui/dialog_box"）。空串 = 不用贴图。
@@ -355,6 +375,22 @@ inline float scale_px(float px_720, float stage_height) {
     return px_720 * (stage_height / 720.0f);
 }
 
+// 缩放基准下限（720p 基准）。舞台高度低于它时，缩放系数不再继续往下走。
+//
+// 为什么需要它：线性缩放 px_720 * (stage_h/720) 在极小窗下会把 padding / radius /
+// border 压成一团（stage_h=240 时系数 0.33，8px 圆角只剩 2.7px、按钮内边距几乎消失），
+// 文字与底板挤在一起不可读。给一个 480p 的下限后，系数最低 0.667，小窗里 UI 仍然
+// 完整可辨，只是整体偏大——比被压垮好得多。720p（1.0）/1080p（1.5）都在下限之上，
+// 完全不受影响。
+inline constexpr float kMinStageScaleHeight = 480.0f;
+
+// 720p 基准像素 -> 当前舞台像素，但缩放基准不低于 kMinStageScaleHeight。
+// 运行时与编辑器预览必须共用这一份（WYSIWYG），不要各自再写 stage_h/720。
+inline float stage_scale(float px_720, float stage_height) {
+    const float baseline = std::max(stage_height, kMinStageScaleHeight);
+    return px_720 * (baseline / 720.0f);
+}
+
 // 解算后的屏幕矩形（相对舞台左上角的像素坐标）。
 // 运行时用它画、编辑器用它画选框与命中——几何只有这一份实现，
 // 避免"编辑器预览和实机位置不一样"这类只在截图对比时才发现的 bug。
@@ -474,6 +510,32 @@ PixelRect rail_button_rect(const UiElement& rail, float stage_w, float stage_h, 
 // 保证运行时命中、运行时绘制、编辑器预览三处完全一致。
 PixelRect choice_item_rect(const UiElement& list, float stage_w, float stage_h, int index,
                            int count);
+
+// ---------------------------------------------------------------------------
+// 命中框：把「算出所有可点区域」抽成只读纯函数。
+//
+// 此前命中框靠 draw() 画按钮时的副作用累积（hud_hits_.push_back / choice_hits_.
+// push_back），生命周期绑定在"这一帧 draw 走过了按钮分支"——draw 提前 return、
+// 走了另一分支或被 continue 跳过时命中就失效或过期。现在绘制与命中各自调用
+// 下面这几个纯函数，命中不再依赖绘制顺序。
+//
+// 这些函数只返回几何（相对舞台左上角的像素矩形），不做动作分派：
+//   - choice 含出现动画的 rise 偏移（命中矩形 = 最终绘制矩形，含 rise）；
+//   - hud/rail 返回全部按钮（含占位/禁用项），调用方按"None / Back / Voice
+//     不注册命中"过滤，几何与绘制逐格一致。
+// ---------------------------------------------------------------------------
+
+// 选项组所有按钮的命中矩形（含 rise 偏移）。count <= 0 时为空。
+std::vector<PixelRect> choice_hit_rects(const UiElement& list, float stage_w, float stage_h,
+                                        int count, float rise);
+
+// 功能栏所有按钮的命中矩形（按可见按钮顺序，含占位/禁用项）。count 由调用方从
+// layout.hud_buttons 取（未配置时回退内置默认），几何只依赖 bar 元素本身。
+std::vector<PixelRect> hud_hit_rects(const UiElement& bar, float stage_w, float stage_h,
+                                     int count);
+
+// 右侧竖排快捷列所有按钮的命中矩形（固定 4 项，含禁用项）。
+std::vector<PixelRect> rail_hit_rects(const UiElement& rail, float stage_w, float stage_h);
 
 // token 索引 <-> ThemeColor。编辑器下拉框用；越界返回 false。
 bool theme_color_at(int index, ThemeColor* out);

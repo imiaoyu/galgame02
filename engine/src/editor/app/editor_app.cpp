@@ -15,6 +15,7 @@
 #include "gal/editor/ui_imgui/inspector_panel.h"
 #include "gal/editor/ui_imgui/node_graph_panel.h"
 #include "gal/editor/ui_imgui/widgets.h"
+#include "gal/editor/ui_imgui/widgets_asset.h"
 #include "gal/ir/references.h"
 #include "gal/ir/validation.h"
 #include "gal/util/action_meta.h"
@@ -626,16 +627,34 @@ void EditorApp::register_default_panels() {
     panels_.add(std::move(ui_designer),
                 panel::DockArea{panel::PanelId::UiDesigner, panel::DockSlot::Center, 1.0f});
 
-    panels_.add(std::make_unique<ui_imgui::DialogueEditorPanel>(&project_),
+    // 资源引用字段（Inspector / 剧情编辑 / 角色面板共用）的缩略图管线：
+    // resource_id -> 解析路径 -> TextureManager 解码缓存，与舞台预览 / 界面设计器
+    // 完全同源，保证"预览、实机、Inspector"三处看到的是同一张图。
+    ui_imgui::AssetThumbnailLookup asset_thumb =
+        [this](const std::string& resource_id) -> ui_imgui::AssetThumbnail {
+            const std::string path = resources_.resolve(resource_id);
+            if (path.empty()) return {};
+            const game::TextureInfo* info = textures_.load(path);
+            if (info == nullptr || !info->valid()) return {};
+            return ui_imgui::AssetThumbnail{info->gl_texture, info->width, info->height};
+        };
+
+    auto dialogue = std::make_unique<ui_imgui::DialogueEditorPanel>(&project_);
+    dialogue->set_thumbnail_lookup(asset_thumb);
+    panels_.add(std::move(dialogue),
                 panel::DockArea{panel::PanelId::DialogueTable, panel::DockSlot::Right, 0.34f});
 
     // 角色设定面板：工程角色表的可视化编辑，对白说话人下拉的候选来源。
     // 注册进 registry 后，「视图」菜单会自动出现勾选项（菜单由注册表驱动，见 draw_menu_bar）。
-    panels_.add(std::make_unique<ui_imgui::CharacterPanel>(&project_),
+    auto characters = std::make_unique<ui_imgui::CharacterPanel>(&project_);
+    characters->set_thumbnail_lookup(asset_thumb);
+    panels_.add(std::move(characters),
                 panel::DockArea{panel::PanelId::Characters, panel::DockSlot::Left, 0.20f});
 
     node_provider_ = std::make_unique<IrNodeProvider>(&project_, &context_);
-    panels_.add(std::make_unique<ui_imgui::InspectorPanel>(node_provider_.get(), evaluator_),
+    auto inspector = std::make_unique<ui_imgui::InspectorPanel>(node_provider_.get(), evaluator_);
+    inspector->set_resource_context(&project_, asset_thumb);
+    panels_.add(std::move(inspector),
                 panel::DockArea{panel::PanelId::Inspector, panel::DockSlot::Right, 0.34f});
 
     // Inspector 与 IR 双向绑定：读靠 views_for，写靠 editable_for 给出的句柄。
@@ -1729,6 +1748,17 @@ bool EditorApp::initialize(const std::string& title) {
         return game::StageTexture{info->gl_texture, info->width, info->height};
     });
 
+    // 说话人着色：按对白 speaker（显示名）查角色表取 color。查不到 / 未配色返回 0，
+    // RuntimeStage 回退到姓名框主题色。让"樱/主人公"等角色姓名各显示自己的设定色。
+    stage_.set_speaker_color_lookup([this](const std::string& speaker) -> ImU32 {
+        const gal::ir::Character* ch = gal::ir::find_character_by_name(project_, speaker);
+        if (ch == nullptr || ch->color.empty()) return 0;
+        bool ok = false;
+        const std::uint32_t rgba = gal::ui::Theme::parse_color(ch->color, &ok);
+        if (!ok) return 0;
+        return gal::util::theme_to_imcol32(rgba);
+    });
+
     // Inspector 的字段真相源是元数据：没有注册就一行都渲染不出来。
     // 放在面板注册之前，保证第一帧绘制时模型已经有字段可建。
     {
@@ -2043,11 +2073,26 @@ void EditorApp::draw_game() {
         }
     }
 
-    // 顶部状态条
-    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + 12.0f, ImGui::GetWindowPos().y + 8.0f));
-    ImGui::TextDisabled("%s  |  %s  |  Tab 存档 · H 回看 · F1 设置 · 按住 Ctrl 跳过",
-                        node_title.c_str(), status_message_.c_str());
-    ImGui::Dummy(ImVec2(1.0f, 1.0f));
+    // 顶部状态条：先画一条半透明暗色底板，再写白字。
+    // 之前用 TextDisabled（灰字）直接压在舞台顶、无任何底板，明亮教室背景上几乎看不清。
+    // 这里用窗口 drawList 画一条从上到下渐隐的暗色条（顶 alpha 150 -> 底 0），
+    // 让白字在任意背景（明亮/昏暗）上都满足可读对比度；条高随状态文字一行，圆角 0 铺满宽度。
+    {
+        const ImVec2 bar_min(ImGui::GetWindowPos().x, ImGui::GetWindowPos().y);
+        ImDrawList* bar_dl = ImGui::GetWindowDrawList();
+        const float bar_font = ImGui::GetFontSize();
+        const float bar_h = bar_font + 16.0f; // 上下各留 8px 呼吸
+        const ImVec2 bar_max(bar_min.x + ImGui::GetWindowWidth(), bar_min.y + bar_h);
+        const ImU32 bar_top = IM_COL32(0, 0, 0, 150);
+        const ImU32 bar_bot = IM_COL32(0, 0, 0, 0);
+        bar_dl->AddRectFilledMultiColor(bar_min, bar_max, bar_top, bar_top, bar_bot, bar_bot);
+        ImGui::SetCursorScreenPos(ImVec2(bar_min.x + 12.0f, bar_min.y + 8.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 235));
+        ImGui::Text("%s  |  %s  |  Tab 存档 · H 回看 · F1 设置 · 按住 Ctrl 跳过",
+                    node_title.c_str(), status_message_.c_str());
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(1.0f, bar_h));
+    }
 
     ImGui::End();
 

@@ -2,6 +2,7 @@
 
 #include "gal/editor/core/app_context.h"
 #include "gal/editor/panel/panel.h"
+#include "gal/editor/ui_imgui/widgets_asset.h"
 #include "gal/ir/ir_document.h"
 
 #include <cstddef>
@@ -24,6 +25,10 @@ public:
 
     void draw(core::AppContext& context) override;
 
+    // 注入缩略图查询回调（resource_id -> 解码纹理）。宿主在注册面板后调用；
+    // 未注入时资源字段仍可编辑，只是缩略图回退为占位色块。
+    void set_thumbnail_lookup(AssetThumbnailLookup lookup) { thumbnail_ = std::move(lookup); }
+
 private:
     // 文本/数值控件「编辑前的值」，键是 ImGui 控件 ID。
     // 不能用单个槽：点上面控件时，另一个控件会在同一帧失焦并提交，
@@ -44,6 +49,8 @@ private:
                      std::size_t index, bool alternate);
 
     gal::ir::Project* project_ = nullptr;
+    // 资源字段缩略图查询回调，见 set_thumbnail_lookup。不持有工程/纹理数据。
+    AssetThumbnailLookup thumbnail_;
 };
 
 } // namespace gal::editor::ui_imgui

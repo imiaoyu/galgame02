@@ -61,8 +61,8 @@ inline float ref_px(float stage_height, float px_at_1080) {
 // 供 add_text_fx 使用。默认（两值都 0）has_effect()==false，各调用点走原有路径。
 inline draw::TextFx text_fx_from_style(const gal::ui::UiStyle& style, float stage_h) {
     draw::TextFx fx;
-    fx.outline_px = gal::ui::scale_px(style.text_outline_px, stage_h);
-    fx.shadow_px = gal::ui::scale_px(style.text_shadow_px, stage_h);
+    fx.outline_px = gal::ui::stage_scale(style.text_outline_px, stage_h);
+    fx.shadow_px = gal::ui::stage_scale(style.text_shadow_px, stage_h);
     fx.shadow_rgba = style.text_shadow_rgba;
     return fx;
 }
@@ -105,6 +105,18 @@ std::size_t utf8_byte_offset(const std::string& text, std::size_t chars) {
         ++count;
     }
     return i;
+}
+
+// 选项组的「出现动画」标识：把所有选项文本拼成一个 key。
+// key 变化 = 新的一组选项，重置淡入/上浮动画时钟。放在纯 helper 里，
+// 让「动画时钟推进」与「绘制」解耦——命中框的计算不必依赖绘制走到哪一步。
+std::string choices_appear_key(const StageState& state) {
+    std::string key;
+    for (const auto& choice : state.pending_choices) {
+        key += choice.text;
+        key += '\x1E';
+    }
+    return key;
 }
 
 // 手动折行：按码点累加宽度，保证 DrawList 一次提交。
@@ -1488,6 +1500,38 @@ void RuntimeStage::draw() {
     const ImVec2 d_min(dialog_min_local.x + window_pos.x, dialog_min_local.y + window_pos.y);
     const ImVec2 d_max(dialog_max_local.x + window_pos.x, dialog_max_local.y + window_pos.y);
 
+    // -----------------------------------------------------------------------
+    // 选项命中框：无条件按当前状态重算（不再依赖下方绘制分支的副作用累积）。
+    // 新选项组在此重置出现动画时钟；绘制段复用同一 progress/rise，两端永远一致。
+    // 命中矩形 = choice_hit_rects（含 rise 偏移的最终矩形）+ stage_min_，存窗口局部坐标。
+    // -----------------------------------------------------------------------
+    if (state_ && !state_->pending_choices.empty()) {
+        const std::string appear_key = choices_appear_key(*state_);
+        if (appear_key != last_choices_appear_key_) {
+            last_choices_appear_key_ = appear_key;
+            choices_appear_time_ = ImGui::GetTime();
+        }
+        const double since_appear = ImGui::GetTime() - choices_appear_time_;
+        choice_progress_ = std::clamp(static_cast<float>(since_appear / 0.2), 0.0f, 1.0f);
+        const gal::ui::UiElement& list_el =
+            layout.element_or_default(gal::ui::ui_ids::kChoiceList);
+        const std::vector<gal::ui::PixelRect> hits = gal::ui::choice_hit_rects(
+            list_el, stage_w, stage_h, static_cast<int>(state_->pending_choices.size()),
+            (1.0f - choice_progress_) * 12.0f);
+        choice_hits_.clear();
+        choice_hits_.reserve(hits.size());
+        for (const gal::ui::PixelRect& rect : hits) {
+            choice_hits_.push_back(
+                {ImVec2(stage_min_.x + rect.x, stage_min_.y + rect.y),
+                 ImVec2(stage_min_.x + rect.right(), stage_min_.y + rect.bottom())});
+        }
+    } else {
+        // 没有选项时清空，避免残留上一组的命中（点了空白处却选中旧选项）。
+        choice_hits_.clear();
+        last_choices_appear_key_.clear();
+        choice_progress_ = 1.0f;
+    }
+
     // 颜色由 token/显式 RGBA + alpha + opacity 统一解析；
     // 历史常量里的 215/190 等 alpha 已折算进默认布局，这里不再重复乘。
     const ImU32 dialog_fill = gal::util::theme_to_imcol32(gal::ui::resolve_color(
@@ -1496,8 +1540,8 @@ void RuntimeStage::draw() {
     const ImU32 dialog_border = gal::util::theme_to_imcol32(gal::ui::resolve_color(
         theme_, box.style.border_token, box.style.border_rgba, box.style.border_alpha,
         box.style.opacity));
-    const float dialog_radius = gal::ui::scale_px(box.style.radius_px, stage_h);
-    const float dialog_border_w = gal::ui::scale_px(box.style.border_width, stage_h);
+    const float dialog_radius = gal::ui::stage_scale(box.style.radius_px, stage_h);
+    const float dialog_border_w = gal::ui::stage_scale(box.style.border_width, stage_h);
 
     // 九宫格贴图底板：作者填了 image 且 texture_lookup_ 解析到有效纹理时，把底板按
     // 切片拆 9 格绘制（四角原样、四边单轴拉伸、中心双向拉伸）。几何来自共享的
@@ -1595,10 +1639,10 @@ void RuntimeStage::draw() {
             layout.element_or_default(gal::ui::ui_ids::kNameBox);
         const gal::ui::PixelRect name_rect =
             gal::ui::resolve_rect(name_el, stage_w, stage_h);
-        const float name_pad_x = gal::ui::scale_px(name_el.style.padding_x, stage_h);
-        const float name_pad_y = gal::ui::scale_px(name_el.style.padding_y, stage_h);
+        const float name_pad_x = gal::ui::stage_scale(name_el.style.padding_x, stage_h);
+        const float name_pad_y = gal::ui::stage_scale(name_el.style.padding_y, stage_h);
         const float name_font_size =
-            name_el.font_size > 0.0f ? gal::ui::scale_px(name_el.font_size, stage_h)
+            name_el.font_size > 0.0f ? gal::ui::stage_scale(name_el.font_size, stage_h)
                                      : gal::ui::auto_font_size(name_el.id, stage_h);
         // w == 0 表示按内容自适应：保留下限与「文字宽 + 左右内边距」的历史语义。
         const float name_w =
@@ -1618,11 +1662,26 @@ void RuntimeStage::draw() {
         const ImU32 name_border = gal::util::theme_to_imcol32(gal::ui::resolve_color(
             theme_, name_el.style.border_token, name_el.style.border_rgba,
             name_el.style.border_alpha, name_el.style.opacity));
-        const ImU32 name_text_color = gal::util::theme_to_imcol32(gal::ui::resolve_color(
-            theme_, name_el.style.text_token, name_el.style.text_rgba,
-            name_el.style.text_alpha, name_el.style.opacity));
-        const float name_radius = gal::ui::scale_px(name_el.style.radius_px, stage_h);
-        const float name_border_w = gal::ui::scale_px(name_el.style.border_width, stage_h);
+        // 姓名色：优先用说话人的角色色（Character.color），作者在角色面板给角色配了颜色时
+        // 姓名用该色渲染，提升说话人辨识度；未注入回调 / 该说话人无色 / 返回 0 时，
+        // 回退到姓名框元素的主题/样式色（原有行为，零回归）。
+        const ImU32 name_text_color = [&] {
+            if (speaker_color_lookup_) {
+                const ImU32 speaker_col = speaker_color_lookup_(state_->speaker);
+                if (speaker_col != 0) {
+                    // 角色色是 0xRRGGBB（alpha=FF）。with_alpha 第二参要 0..255 整数 alpha，
+                    // 而 opacity 是 0..1 浮点——直接传会被强转成 0/1（近全透明，文字看不见）。
+                    // 必须乘 255 再取整，与元素 opacity 淡出行为一致。
+                    const int a = static_cast<int>(name_el.style.opacity * 255.0f + 0.5f);
+                    return with_alpha(speaker_col, a);
+                }
+            }
+            return gal::util::theme_to_imcol32(gal::ui::resolve_color(
+                theme_, name_el.style.text_token, name_el.style.text_rgba,
+                name_el.style.text_alpha, name_el.style.opacity));
+        }();
+        const float name_radius = gal::ui::stage_scale(name_el.style.radius_px, stage_h);
+        const float name_border_w = gal::ui::stage_scale(name_el.style.border_width, stage_h);
 
         // Summer Pockets 扁平样式：无填充、无边框、无圆角时，不画底板/投影/
         // 左侧强调条，改为「点状引导线 + 末端蝴蝶」（参考截图形状）。
@@ -1713,10 +1772,10 @@ void RuntimeStage::draw() {
         const gal::ui::PixelRect text_rect =
             gal::ui::resolve_rect(text_el, stage_w, stage_h);
         const float text_font_size =
-            text_el.font_size > 0.0f ? gal::ui::scale_px(text_el.font_size, stage_h)
+            text_el.font_size > 0.0f ? gal::ui::stage_scale(text_el.font_size, stage_h)
                                      : gal::ui::auto_font_size(text_el.id, stage_h);
-        const float pad_x = gal::ui::scale_px(text_el.style.padding_x, stage_h);
-        const float pad_y = gal::ui::scale_px(text_el.style.padding_y, stage_h);
+        const float pad_x = gal::ui::stage_scale(text_el.style.padding_x, stage_h);
+        const float pad_y = gal::ui::stage_scale(text_el.style.padding_y, stage_h);
         const float line_height = text_font_size * text_el.line_spacing;
         // 宽度下限 1px：作者把排版区宽设成 0（自适应）时，负宽度会让 wrap_text
         // 每个字换一行，看起来像"文字竖排"，且不会有任何报错。
@@ -1793,8 +1852,8 @@ void RuntimeStage::draw() {
                          stage_min_.y + hint_rect.y + hint_rect.h * 0.5f + window_pos.y + bob);
         // 扁平样式（参考图）：这里是一只轻轻呼吸的小蝴蝶，不是三角形——
         // 圆底托 + 三角是旧胶囊时代的"等待点击"，会在浅色画面上显得很重。
-        const float hint_radius = gal::ui::scale_px(hint_el.style.radius_px, stage_h);
-        const float hint_border = gal::ui::scale_px(hint_el.style.border_width, stage_h);
+        const float hint_radius = gal::ui::stage_scale(hint_el.style.radius_px, stage_h);
+        const float hint_border = gal::ui::stage_scale(hint_el.style.border_width, stage_h);
         const bool flat_hint = unpack(gal::util::theme_to_imcol32(gal::ui::resolve_color(
                                   theme_, hint_el.style.fill_token, hint_el.style.fill_rgba,
                                   hint_el.style.fill_alpha, hint_el.style.opacity))).a == 0 &&
@@ -1812,20 +1871,10 @@ void RuntimeStage::draw() {
     }
 
     // 6) 选项 UI：对话框上方垂直堆叠，DrawList 手绘 + 手动命中 + 键盘导航动效。
-    choice_hits_.clear();
+    // 命中框已在对话框段按 choice_hit_rects 重算（含 rise 偏移），这里只负责绘制，
+    // 并复用同一 progress/rise，保证"画出来的按钮"与"能点中的矩形"逐帧一致。
     if (state_ && !state_->pending_choices.empty()) {
-        // 选项组首次出现时间：用于 200ms 淡入 / 上浮动画。
-        std::string appear_key;
-        for (const auto& c : state_->pending_choices) {
-            appear_key += c.text;
-            appear_key += '\x1E';
-        }
-        if (appear_key != last_choices_appear_key_) {
-            last_choices_appear_key_ = appear_key;
-            choices_appear_time_ = ImGui::GetTime();
-        }
-        const float progress = std::clamp(
-            static_cast<float>((ImGui::GetTime() - choices_appear_time_) / 0.2), 0.0f, 1.0f);
+        const float progress = choice_progress_;
         const float rise = (1.0f - progress) * 12.0f;
         const auto fade = [&](ImU32 c) {
             Channels ch = unpack(c);
@@ -1838,13 +1887,13 @@ void RuntimeStage::draw() {
             layout.element_or_default(gal::ui::ui_ids::kChoiceList);
         // 按钮几何全部由 choice_item_rect 派生，运行时不再重算堆叠公式，
         // 保证绘制、命中与编辑器预览三处永远一致。
-        const float button_radius = gal::ui::scale_px(list_el.style.radius_px, stage_h);
-        const float pad_x = gal::ui::scale_px(list_el.style.padding_x, stage_h);
+        const float button_radius = gal::ui::stage_scale(list_el.style.radius_px, stage_h);
+        const float pad_x = gal::ui::stage_scale(list_el.style.padding_x, stage_h);
         const float label_font_size =
-            list_el.font_size > 0.0f ? gal::ui::scale_px(list_el.font_size, stage_h)
+            list_el.font_size > 0.0f ? gal::ui::stage_scale(list_el.font_size, stage_h)
                                      : gal::ui::auto_font_size(list_el.id, stage_h);
         const float button_border_w =
-            std::max(gal::ui::scale_px(list_el.style.border_width, stage_h), 1.0f);
+            std::max(gal::ui::stage_scale(list_el.style.border_width, stage_h), 1.0f);
         // 常态色走 fill_*；悬停/键盘选中优先 hover_token，
         // 没配 hover token 时用常态色提亮，保留「总有可辨识高亮」的旧行为。
         const ImU32 button_fill = gal::util::theme_to_imcol32(gal::ui::resolve_color(
@@ -1868,10 +1917,9 @@ void RuntimeStage::draw() {
             list_el.style.text_alpha, list_el.style.opacity));
         // 选项文字的描边/阴影（作者主动开启；默认无效果，等价普通 AddText）。
         const draw::TextFx choice_fx = text_fx_from_style(list_el.style, stage_h);
-        // Summer Pockets 扁平样式触发条件：无圆角且无边框（与新默认布局一致）。
-        // 注意不能用 button_border_w 判断——它带 max(...,1.0f) 下限，恒大于 0。
-        const float choice_border_w = gal::ui::scale_px(list_el.style.border_width, stage_h);
-        const bool flat_choice = button_radius <= 0.0f && choice_border_w <= 0.0f;
+        // 扁平（Summer Pockets 绶带）或经典（圆角 + 描边）由数据显式声明，
+        // 渲染层不再用 radius/border 的数值反推作者意图。
+        const bool flat_choice = gal::ui::is_flat(list_el.style.variant);
         // 底部操作提示仍贴着对话框上沿；选项组自身位置由 list 的 rect 决定。
         const float group_bottom = dialog_min_local.y - stage_h * 0.055f;
         // 不依赖 IMGUI_DEFINE_MATH_OPERATORS，手动换算窗口局部坐标。
@@ -1885,11 +1933,12 @@ void RuntimeStage::draw() {
             // rise 仍作用在 y 上：选项组淡入时整体从下方 12px 上浮。
             const ImVec2 bmin_local(stage_min_.x + item.x, stage_min_.y + item.y + rise);
             const ImVec2 bmax_local(bmin_local.x + item.w, bmin_local.y + item.h);
-            choice_hits_.push_back({bmin_local, bmax_local});
+            // 命中矩形来自 choice_hits_（对话框段重算），与这里的绘制矩形同源。
+            const HitRect& hit = choice_hits_[i];
 
             const ImVec2 bmin(bmin_local.x + window_pos.x, bmin_local.y + window_pos.y);
             const ImVec2 bmax(bmax_local.x + window_pos.x, bmax_local.y + window_pos.y);
-            const bool hovered = choice_hits_.back().contains(mouse_local);
+            const bool hovered = hit.contains(mouse_local);
             const bool focused = hovered || (static_cast<int>(i) == keyboard_selected_);
             const bool pressed = hovered && mouse_down;
 
@@ -2055,7 +2104,7 @@ void RuntimeStage::draw() {
         const ImVec2 b_min(stage_min_.x + bar_rect.x + window_pos.x,
                            stage_min_.y + bar_rect.y + window_pos.y);
         const ImVec2 b_max(b_min.x + bar_rect.w, b_min.y + bar_rect.h);
-        const float bar_radius = gal::ui::scale_px(bar.style.radius_px, stage_h);
+        const float bar_radius = gal::ui::stage_scale(bar.style.radius_px, stage_h);
 
         const ImU32 bar_fill = gal::util::theme_to_imcol32(gal::ui::resolve_color(
             theme_, bar.style.fill_token, bar.style.fill_rgba, bar.style.fill_alpha,
@@ -2072,7 +2121,7 @@ void RuntimeStage::draw() {
         const ImU32 bar_accent = gal::util::theme_to_imcol32(gal::ui::resolve_color(
             theme_, static_cast<int>(gal::ui::ThemeColor::AccentPrimary), 0u, 1.0f,
             bar.style.opacity));
-        const float bar_border_w = gal::ui::scale_px(bar.style.border_width, stage_h);
+        const float bar_border_w = gal::ui::stage_scale(bar.style.border_width, stage_h);
         // 功能栏文字的描边/阴影。默认无效果时各处沿用既有的 1px 硬投影（零回归）。
         const draw::TextFx bar_fx = text_fx_from_style(bar.style, stage_h);
 
@@ -2091,7 +2140,7 @@ void RuntimeStage::draw() {
         }
 
         const float bar_font = bar.font_size > 0.0f
-                                   ? gal::ui::scale_px(bar.font_size, stage_h)
+                                   ? gal::ui::stage_scale(bar.font_size, stage_h)
                                    : gal::ui::auto_font_size(bar.id, stage_h);
         const ImVec2 mouse_local(ImGui::GetIO().MousePos.x - window_pos.x,
                                  ImGui::GetIO().MousePos.y - window_pos.y);
@@ -2103,6 +2152,11 @@ void RuntimeStage::draw() {
         // 按钮数量 / 文案 / 动作全部来自 layout.hud_buttons（作者可配置）；
         // 未配置时 hud_button_count(layout) 回退内置默认 12 项。
         const int count = gal::ui::hud_button_count(layout);
+
+        // 命中框与绘制矩形同源：先按 hud_hit_rects 一次性算出所有按钮矩形（含占位/禁用），
+        // 命中列表再过滤掉 None / Back。命中不再依赖"这一帧画到了哪个按钮"的副作用累积。
+        const std::vector<gal::ui::PixelRect> hit_rects =
+            gal::ui::hud_hit_rects(bar, stage_w, stage_h, count);
 
         for (int i = 0; i < count; ++i) {
             const gal::ui::HudButtonAction hud_button =
@@ -2122,8 +2176,12 @@ void RuntimeStage::draw() {
             // 更不能因为它映射到 Hide 而误把界面藏起来，或让 Back 吞掉点击却无反馈。
             const bool disabled = hud_button == gal::ui::HudButtonAction::None ||
                                   action == HudAction::Back;
-            if (!disabled) {
-                hud_hits_.push_back({HitRect{local_min, local_max}, action});
+            if (!disabled && i < static_cast<int>(hit_rects.size())) {
+                const gal::ui::PixelRect& hit = hit_rects[i];
+                hud_hits_.push_back({HitRect{ImVec2(stage_min_.x + hit.x, stage_min_.y + hit.y),
+                                             ImVec2(stage_min_.x + hit.right(),
+                                                    stage_min_.y + hit.bottom())},
+                                     action});
             }
 
             // 「返回」引擎没有历史回退能力：画成 45% 亮度的禁用观感、不响应 hover。
@@ -2160,7 +2218,7 @@ void RuntimeStage::draw() {
                                         label).x;
                 const ImVec2 flat_pos(
                     (screen_min.x + screen_max.x - flat_text_w) * 0.5f,
-                    screen_max.y - bar_font - gal::ui::scale_px(2.0f, stage_h));
+                    screen_max.y - bar_font - gal::ui::stage_scale(2.0f, stage_h));
                 const ImU32 flat_text_col =
                     disabled ? scaled_rgb(bar_text, 0.45f) : (active ? bar_accent : bar_text);
                 // 文案裁剪保护：作者调大 font_size / 加长文案 / 缩窄 bar_w 时，
@@ -2231,8 +2289,8 @@ void RuntimeStage::draw() {
         const ImVec2 r_min(stage_min_.x + rail_rect.x + window_pos.x,
                            stage_min_.y + rail_rect.y + window_pos.y);
         const ImVec2 r_max(r_min.x + rail_rect.w, r_min.y + rail_rect.h);
-        const float rail_radius = gal::ui::scale_px(rail.style.radius_px, stage_h);
-        const float rail_border_w = gal::ui::scale_px(rail.style.border_width, stage_h);
+        const float rail_radius = gal::ui::stage_scale(rail.style.radius_px, stage_h);
+        const float rail_border_w = gal::ui::stage_scale(rail.style.border_width, stage_h);
 
         const ImU32 rail_fill = gal::util::theme_to_imcol32(gal::ui::resolve_color(
             theme_, rail.style.fill_token, rail.style.fill_rgba, rail.style.fill_alpha,
@@ -2261,13 +2319,17 @@ void RuntimeStage::draw() {
         }
 
         const float rail_font = rail.font_size > 0.0f
-                                    ? gal::ui::scale_px(rail.font_size, stage_h)
+                                    ? gal::ui::stage_scale(rail.font_size, stage_h)
                                     : gal::ui::auto_font_size(rail.id, stage_h);
-        const float rail_pad_x = gal::ui::scale_px(rail.style.padding_x, stage_h);
+        const float rail_pad_x = gal::ui::stage_scale(rail.style.padding_x, stage_h);
         const ImVec2 mouse_local(ImGui::GetIO().MousePos.x - window_pos.x,
                                  ImGui::GetIO().MousePos.y - window_pos.y);
         const bool interactive = static_cast<bool>(rail_handler_);
         const int count = gal::ui::rail_button_count();
+        // 命中框与绘制矩形同源：rail_hit_rects 一次性算出 4 格（含禁用的语音项），
+        // 命中列表再过滤掉 Voice。与功能栏同一套做法，不依赖绘制分支的副作用累积。
+        const std::vector<gal::ui::PixelRect> hit_rects =
+            gal::ui::rail_hit_rects(rail, stage_w, stage_h);
 
         for (int i = 0; i < count; ++i) {
             if (i >= static_cast<int>(sizeof(kRailActions) / sizeof(kRailActions[0]))) break;
@@ -2283,8 +2345,12 @@ void RuntimeStage::draw() {
             // 参照 HUD Back 的禁用观感——降亮度、不 hover 高亮、不设手型光标，
             // 并且不注册命中。枚举值与等分布局都不动。
             const bool disabled = action == RailAction::Voice;
-            if (!disabled) {
-                rail_hits_.push_back({HitRect{local_min, local_max}, action});
+            if (!disabled && i < static_cast<int>(hit_rects.size())) {
+                const gal::ui::PixelRect& hit = hit_rects[i];
+                rail_hits_.push_back(
+                    {HitRect{ImVec2(stage_min_.x + hit.x, stage_min_.y + hit.y),
+                             ImVec2(stage_min_.x + hit.right(), stage_min_.y + hit.bottom())},
+                     action});
             }
 
             const bool hovered = interactive && !disabled &&

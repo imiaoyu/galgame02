@@ -230,6 +230,12 @@ void read_style(const core::Json& node, UiStyle* style) {
     read_number(node, "padding_x", &style->padding_x);
     read_number(node, "padding_y", &style->padding_y);
     read_number(node, "opacity", &style->opacity);
+    // 视觉套装（扁平/经典）。老工程没有该字段时保持结构体默认 Flat，
+    // 与引入该字段前的 Summer Pockets 默认外观等价（零回归）。
+    if (const core::Json* variant_node = node.find("variant");
+        variant_node != nullptr && variant_node->type == core::Json::Type::String) {
+        style->variant = variant_from_name(variant_node->text);
+    }
     // 九宫格贴图 + 文字描边/阴影。老工程没有这些字段时 read_* 直接跳过，
     // style 保持结构体默认值（image 空、slice 0、outline/shadow 0），
     // 于是渲染走原有纯色/渐变与既有投影路径，观感与改动前完全一致。
@@ -291,6 +297,11 @@ core::Json style_json(const UiStyle& style) {
     node.set("padding_x", number_json(style.padding_x));
     node.set("padding_y", number_json(style.padding_y));
     node.set("opacity", number_json(style.opacity));
+    // 视觉套装：Flat 是默认（老工程缺字段即 Flat），只有显式选了经典时才落盘，
+    // 让未改动该字段的老工程 JSON 保持改动前的样子（省噪声、可 diff）。
+    if (style.variant != UiVariant::Flat) {
+        node.set("variant", core::Json::string(variant_name(style.variant)));
+    }
     // 九宫格贴图与文字描边/阴影：只写"非默认"的字段，让未启用这些特性的老工程
     // JSON 保持改动前的样子（零噪声、可 diff）。缺字段读回即默认值，往返等价。
     if (!style.image.empty()) node.set("image", core::Json::string(style.image));
@@ -778,6 +789,20 @@ const char* grow_name(UiGrow grow) {
     return "down";
 }
 
+const char* variant_name(UiVariant variant) {
+    switch (variant) {
+        case UiVariant::Default: return "default";
+        case UiVariant::Flat: return "flat";
+    }
+    return "flat";
+}
+
+UiVariant variant_from_name(std::string_view name) {
+    // 未知字符串归 Flat：与"老工程缺该字段"同义，保持历史默认外观。
+    if (name == "default") return UiVariant::Default;
+    return UiVariant::Flat;
+}
+
 const char* item_kind_name(UiItemKind kind) {
     switch (kind) {
         case UiItemKind::Button: return "button";
@@ -1116,6 +1141,8 @@ void UiLayout::clamp() {
         style.border_token = sane_token(style.border_token);
         style.text_token = sane_token(style.text_token);
         style.hover_token = sane_token(style.hover_token);
+        // 视觉套装只有两档：任何越界值（理论上读不到）收敛为 Flat，渲染层不会踩空。
+        if (style.variant != UiVariant::Default) style.variant = UiVariant::Flat;
     }
 
     for (auto& screen : screens) {
@@ -1549,6 +1576,7 @@ UiLayout UiLayout::preset_layout(std::string_view preset_id) {
         box->style.border_alpha = 190.0f / 255.0f;
         box->style.border_width = 1.0f;
         box->style.radius_px = 10.0f;
+        box->style.variant = UiVariant::Default; // 经典胶囊风：走投影/描边分支
     }
     if (UiElement* name = layout.find(ui_ids::kNameBox)) {
         name->rect = UiRect{0.08f, 0.635f, 0.0f, 0.075f};
@@ -1587,6 +1615,7 @@ UiLayout UiLayout::preset_layout(std::string_view preset_id) {
         choices->style.border_width = 1.0f;
         choices->style.radius_px = 8.0f;
         choices->style.padding_x = 23.0f;
+        choices->style.variant = UiVariant::Default; // 经典列表式选项：非绶带
         choices->item_height = 61.0f;
         choices->item_gap = 13.0f;
         choices->font_size = 0.0f;
@@ -1852,9 +1881,10 @@ PixelRect resolve_rect(const UiElement& element, float stage_w, float stage_h) {
 
 PixelRect resolve_window_rect(const UiElement& element, float view_w, float view_h) {
     // 尺寸优先用 720p 基准像素；未配置时退回旧的归一化 rect，老数据也能画。
-    const float w = element.window_w_px > 0.0f ? scale_px(element.window_w_px, view_h)
+    // 走 stage_scale：极小窗下缩放基准有下限，窗口面板不会被压成一团。
+    const float w = element.window_w_px > 0.0f ? stage_scale(element.window_w_px, view_h)
                                                : element.rect.w * view_w;
-    const float h = element.window_h_px > 0.0f ? scale_px(element.window_h_px, view_h)
+    const float h = element.window_h_px > 0.0f ? stage_scale(element.window_h_px, view_h)
                                                : element.rect.h * view_h;
     return anchored_rect(element.anchor, element.rect.x * view_w, element.rect.y * view_h, w, h);
 }
@@ -1876,10 +1906,10 @@ void nine_slice_rects(const PixelRect& box, float tex_w, float tex_h, float slic
     if (box_w <= 0.0f || box_h <= 0.0f) return;
 
     // 1) 720p 基准像素 -> 底板（目标）像素。
-    float dl = scale_px(slice_l, stage_h);
-    float dr = scale_px(slice_r, stage_h);
-    float dt = scale_px(slice_t, stage_h);
-    float db = scale_px(slice_b, stage_h);
+    float dl = stage_scale(slice_l, stage_h);
+    float dr = stage_scale(slice_r, stage_h);
+    float dt = stage_scale(slice_t, stage_h);
+    float db = stage_scale(slice_b, stage_h);
     // 2) 底板像素 -> 源贴图像素：按"贴图 / 底板"尺寸比换算。贴图尺寸无效
     //    （<=0）时源边距退化为 0，此时等价于整图取样，不会越界。
     const float sx = (tex_w > 0.0f) ? (tex_w / box_w) : 0.0f;
@@ -1973,7 +2003,7 @@ PixelRect hud_button_rect(const UiElement& bar, float stage_w, float stage_h, in
                           int count) {
     if (index < 0 || count <= 0 || index >= count) return PixelRect{};
     const PixelRect area = resolve_rect(bar, stage_w, stage_h);
-    const float pad = scale_px(bar.style.padding_x, stage_h);
+    const float pad = stage_scale(bar.style.padding_x, stage_h);
     // 横向用 padding_x 均分；纵向固定按高度 8% 留白。
     // 之前纵向也减 padding_x，作者把内边距调到 40 时按钮会变成 1px 高的可点条并掉出胶囊。
     const float usable = std::max(area.w - pad * 2.0f, 0.0f);
@@ -1992,7 +2022,7 @@ PixelRect rail_button_rect(const UiElement& rail, float stage_w, float stage_h, 
     const PixelRect area = resolve_rect(rail, stage_w, stage_h);
     // 纵向内缩用 padding_y：padding_x 的语义是"文字距右边缘"，拿它做纵向缩进时
     // 作者一调大，4 个格子就会被压扁——与 hud_button_rect 修过的坑同源。
-    const float pad = scale_px(rail.style.padding_y, stage_h);
+    const float pad = stage_scale(rail.style.padding_y, stage_h);
     // 纵向等分；横向按元素宽度右对齐（文字贴右边，图标贴文字左侧由运行时装）。
     const float usable = std::max(area.h - pad * 2.0f, 0.0f);
     const float step = usable / static_cast<float>(count);
@@ -2012,8 +2042,8 @@ PixelRect choice_item_rect(const UiElement& list, float stage_w, float stage_h, 
     const PixelRect area = resolve_rect(list, stage_w, stage_h);
     // item_height 为 0（未配置）时按舞台高度的 8.5% 兜底，保证总能画出可点的按钮。
     const float item_h =
-        list.item_height > 0.0f ? scale_px(list.item_height, stage_h) : stage_h * 0.085f;
-    const float gap = list.item_gap > 0.0f ? scale_px(list.item_gap, stage_h) : 0.0f;
+        list.item_height > 0.0f ? stage_scale(list.item_height, stage_h) : stage_h * 0.085f;
+    const float gap = list.item_gap > 0.0f ? stage_scale(list.item_gap, stage_h) : 0.0f;
 
     PixelRect out;
     out.w = area.w;
@@ -2097,6 +2127,47 @@ PixelRect element_visual_rect(const UiElement& element, float stage_w, float sta
         union_rect = PixelRect{left, top, right - left, bottom - top};
     }
     return union_rect;
+}
+
+// ---------------------------------------------------------------------------
+// 命中框：只读纯函数（见头文件契约）。绘制与命中各自调用，不再靠副作用累积。
+// ---------------------------------------------------------------------------
+
+std::vector<PixelRect> choice_hit_rects(const UiElement& list, float stage_w, float stage_h,
+                                        int count, float rise) {
+    std::vector<PixelRect> hits;
+    if (count <= 0) return hits;
+    hits.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const PixelRect item = choice_item_rect(list, stage_w, stage_h, i, count);
+        // rise 作用在 y 上：选项组淡入时整体从下方上浮，命中矩形跟最终绘制矩形一致。
+        PixelRect hit = item;
+        hit.y = item.y + rise;
+        hits.push_back(hit);
+    }
+    return hits;
+}
+
+std::vector<PixelRect> hud_hit_rects(const UiElement& bar, float stage_w, float stage_h,
+                                     int count) {
+    std::vector<PixelRect> hits;
+    if (count <= 0) return hits;
+    hits.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        // hud_button_rect 对越界下标返回空矩形，这里照实 push（调用方按 w<=0 跳过）。
+        hits.push_back(hud_button_rect(bar, stage_w, stage_h, i, count));
+    }
+    return hits;
+}
+
+std::vector<PixelRect> rail_hit_rects(const UiElement& rail, float stage_w, float stage_h) {
+    std::vector<PixelRect> hits;
+    const int count = rail_button_count();
+    hits.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        hits.push_back(rail_button_rect(rail, stage_w, stage_h, i, count));
+    }
+    return hits;
 }
 
 } // namespace gal::ui

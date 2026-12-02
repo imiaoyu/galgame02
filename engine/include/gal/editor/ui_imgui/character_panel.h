@@ -13,6 +13,7 @@
 #include "gal/editor/core/app_context.h"
 #include "gal/editor/core/character_commands.h"
 #include "gal/editor/panel/panel.h"
+#include "gal/editor/ui_imgui/widgets_asset.h"
 #include "gal/ir/ir_document.h"
 
 #include <cstddef>
@@ -31,6 +32,10 @@ public:
 
     void draw(core::AppContext& context) override;
 
+    // 注入缩略图查询回调（resource_id -> 解码纹理）。宿主在注册面板后调用；
+    // 未注入时立绘资源字段仍可编辑，只是缩略图回退为占位色块。
+    void set_thumbnail_lookup(AssetThumbnailLookup lookup) { thumbnail_ = std::move(lookup); }
+
 private:
     // 画角色列表（左侧）：色块 + 显示名 + id + 立绘。返回是否点了删除。
     void draw_character_list(core::AppContext& context);
@@ -42,6 +47,8 @@ private:
     bool sprite_combo(const char* id, std::string* value, std::string* before);
 
     gal::ir::Project* project_ = nullptr;
+    // 立绘资源字段缩略图查询回调，见 set_thumbnail_lookup。不持有工程/纹理数据。
+    AssetThumbnailLookup thumbnail_;
 
     std::size_t selected_ = 0; // 当前选中角色下标；>= size 表示未选中
     // 文本/颜色控件「编辑前的值」，键是 ImGui 控件 ID（与剧情编辑面板同款，

@@ -1,6 +1,7 @@
 #include "gal/editor/ui_imgui/asset_browser_panel.h"
 
 #include "gal/editor/core/scene_ops.h"
+#include "gal/editor/ui_imgui/widgets_asset.h"
 #include "gal/util/path_util.h"
 #include "gal/util/string_util.h"
 
@@ -236,6 +237,14 @@ void AssetBrowserPanel::draw(core::AppContext& context) {
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s\n双击应用为%s", resource.path.c_str(),
                                   resource.type == "audio" ? "音频指令" : "背景指令");
+            }
+            // 拖拽源：把资源 id 作为 payload，供 Inspector / 剧情编辑 / 角色面板的
+            // 资源引用字段放置赋值（payload 类型 kResourceDragPayload，内容是 id 字符串）。
+            if (ImGui::BeginDragDropSource()) {
+                ImGui::SetDragDropPayload(kResourceDragPayload, resource.id.c_str(),
+                                          resource.id.size() + 1);
+                ImGui::Text("%s", label.c_str()); // 拖拽时跟随鼠标的提示
+                ImGui::EndDragDropSource();
             }
             ImGui::PopID();
 

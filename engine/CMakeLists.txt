@@ -208,6 +208,7 @@ if(GAL_BUILD_APP)
         src/editor/app/main.cpp
         src/editor/app/preview_panel.cpp
         src/editor/ui_imgui/widgets.cpp
+        src/editor/ui_imgui/widgets_asset.cpp
         src/editor/ui_imgui/dock_host.cpp
         src/editor/ui_imgui/inspector_panel.cpp
         src/editor/ui_imgui/canvas_panel.cpp

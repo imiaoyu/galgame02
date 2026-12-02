@@ -2058,6 +2058,19 @@ void UiDesignerPanel::draw_properties(core::AppContext& context) {
         changed |= ImGui::Checkbox("##visible", &element.visible);
 
         section("样式");
+        // 视觉套装：扁平（Summer Pockets 绶带/裸排布）还是经典（投影 + 描边 + 圆角）。
+        // 这是数据显式声明，渲染层据此分支，不再用 radius/border 的缺失反推作者意图。
+        row("视觉套装");
+        {
+            constexpr int kVariantCount = 2;
+            const char* variant_items[kVariantCount] = {"扁平（Summer Pockets）", "经典（胶囊投影）"};
+            int current_variant = static_cast<int>(element.style.variant);
+            if (current_variant < 0 || current_variant >= kVariantCount) current_variant = 0;
+            if (ImGui::Combo("##variant", &current_variant, variant_items, kVariantCount)) {
+                element.style.variant = static_cast<gal::ui::UiVariant>(current_variant);
+                changed = true;
+            }
+        }
         // 颜色来源：token 模式跟随主题（换肤自动生效），自定义模式钉死 RGBA。
         // 两行共用一组控件，token < 0 即"自定义"，数据里不需要额外的模式字段。
         const auto color_source = [&](const char* label, int* token, std::uint32_t* rgba) {
