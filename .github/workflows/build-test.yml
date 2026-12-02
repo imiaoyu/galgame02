@@ -1,0 +1,52 @@
+name: 引擎构建与测试
+
+# 触发：推送到 main / 所有 PR / 手动。守护 gal_tests + gal_engine_tests 两套断言不回归。
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: Windows · MSVC · 构建并测试
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # third_party（SDL3 / Dear ImGui / stb / dr_libs）已提交进仓库，checkout 即自包含，
+      # 无需额外拉取依赖。这里只做缓存加速，命中失败也不影响正确性。
+      - name: 缓存 third_party
+        uses: actions/cache@v4
+        with:
+          path: engine/third_party
+          key: third_party-${{ hashFiles('engine/third_party/**') }}
+
+      # 初始化 MSVC 开发环境：把 cl / link / rc / mt 等统一加进 PATH。
+      # 本地开发时曾反复踩到"rc.exe 找不到""Ninja 落到 Clang 编不过 MSVC STL"的坑，
+      # 根因都是环境变量没就位。用官方 VS 生成器 + 此步骤一次性根治。
+      - name: 初始化 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 用 Visual Studio 生成器（非 Ninja）：MSVC 工具链由 VS 自动定位，
+      # rc / manifest 嵌入由 VS 生成器托管，避免本地手动指定 SDK/rc 路径的脆弱性。
+      - name: 配置 CMake
+        working-directory: engine
+        run: >
+          cmake -S . -B build
+          -G "Visual Studio 17 2022"
+          -A x64
+          -DGAL_BUILD_TESTS=ON
+
+      - name: 构建测试目标
+        working-directory: engine
+        run: cmake --build build --config Debug --target gal_tests gal_engine_tests
+
+      # 用 ctest 跑（CMakeLists 已 add_test 注册两个套件），失败时输出完整日志便于定位。
+      - name: 运行测试
+        working-directory: engine/build
+        run: ctest -C Debug --output-on-failure
