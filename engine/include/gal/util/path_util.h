@@ -176,6 +176,13 @@ inline bool write_file_utf8(const std::string& utf8_path,
                             const std::vector<unsigned char>& data) {
 #ifdef _WIN32
     const std::wstring wide = utf8_to_wide(utf8_path);
+    // CreateFileW 不创建中间目录：父目录不存在时报 ERROR_PATH_NOT_FOUND（gle=3）。
+    // 中文/深层路径尤其容易踩——先确保父目录存在（已存在时 no-op）。
+    std::error_code ec;
+    const std::filesystem::path fs_path(wide);
+    if (fs_path.has_parent_path()) {
+        std::filesystem::create_directories(fs_path.parent_path(), ec);
+    }
     HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE, 0, nullptr,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return false;
