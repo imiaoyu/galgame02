@@ -5,6 +5,7 @@
 //   gal_player.exe my_story.gal.json        # 指定工程文件
 //   gal_player.exe --project a.json         # 显式参数
 //   gal_player.exe --dump-project out.json  # 写出内置示例工程（供导出脚本首次使用）
+//   gal_player.exe --dump-template out.json # 写出多结局模板工程（导出验证/模板分发）
 // 验证/截图用（不传时行为与之前完全一致）：
 //   gal_player.exe --scene main             # 跳到指定场景 id（不用从第一幕点）
 //   gal_player.exe --goto node_01           # 进游戏后跳到指定节点
@@ -18,6 +19,7 @@
 #include "gal/ir/ir_document.h"
 #include "gal/player/player_app.h"
 
+#include <cstdio>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -28,12 +30,15 @@ int main(int argc, char** argv) {
     std::string screenshot_arg; // --screenshot <path>：进游戏后渲染一帧存 PNG 即退出
     float screenshot_warmup = 0.0f; // --screenshot-warmup <sec>：演出时钟推进到该值后再抓
     bool no_title = false;   // --no-title：跳过标题门直接进游戏
+    std::string dump_template; // --dump-template <path>：把多结局模板存成工程 JSON
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--project" && i + 1 < argc) {
             project_path = argv[++i];
         } else if (arg == "--dump-project" && i + 1 < argc) {
             dump_path = argv[++i];
+        } else if (arg == "--dump-template" && i + 1 < argc) {
+            dump_template = argv[++i];
         } else if (arg == "--scene" && i + 1 < argc) {
             scene_arg = argv[++i];
         } else if (arg == "--goto" && i + 1 < argc) {
@@ -53,6 +58,17 @@ int main(int argc, char** argv) {
     if (!dump_path.empty()) {
         std::string error;
         if (!gal::ir::project_save(gal::ir::make_sample_project(), dump_path, &error)) {
+            return 1;
+        }
+        return 0;
+    }
+    // --dump-template：把多结局模板存成工程 JSON。供导出验证 / 模板分发使用——
+    // 不依赖编辑器手动保存，命令行就能拿到一份能跑的模板工程。
+    if (!dump_template.empty()) {
+        std::string error;
+        if (!gal::ir::project_save(gal::ir::make_multi_ending_template(),
+                                   dump_template, &error)) {
+            std::fprintf(stderr, "dump-template 失败: %s\n", error.c_str());
             return 1;
         }
         return 0;
