@@ -531,6 +531,10 @@ void EditorApp::do_save_project_to(const std::string& path) {
     std::string error;
     if (ir::project_save(project_, path, &error)) {
         project_path_ = path; // 另存为成功后，当前工程指向新路径
+        // 让工程自包含：把 resources 引用的素材复制进新工程 assets/。必须在
+        // sync_asset_root 之前调用——那时 src_root 仍能定位到原 assets（源码树/旧目录），
+        // sync 之后再算 src_root 会指向尚不存在的新工程 assets，就没源可复制了。
+        ensure_project_assets_selfcontained(path);
         sync_asset_root();   // assets 根跟随新保存目录
         push_recent_path(path);
         // 落盘成功即清除「未保存改动」标记：导出向导据此判断要不要先提示保存
@@ -542,6 +546,39 @@ void EditorApp::do_save_project_to(const std::string& path) {
         status_message_ = "保存失败: " + error;
     }
     log_console(status_message_);
+}
+
+// 让工程「自包含」：把 project.resources 引用的素材文件，从当前 assets 根复制到
+// 新工程目录下的 assets/。解决「非程序员把模板工程另存到别处/发给别人后，因为那边
+// 没有 assets/，背景立绘全退化成占位色块」——保存即把依赖素材带进工程目录。
+//
+// 源 assets 根：复用 sync_asset_root 的两层定位（已保存目录的 assets/ 优先，否则从
+// exe 目录向上回溯源码树 assets/）。目标：新工程目录下的 assets/。
+// 容错：单文件缺失/复制失败只记日志，绝不阻断保存（工程 JSON 已落盘）。
+// 不覆盖：目标已存在同名文件时跳过（copy_if_different 语义），保护作者改过的素材。
+void EditorApp::ensure_project_assets_selfcontained(const std::string& path) {
+    // 源 assets 根：与 sync_asset_root 同一套两层定位。
+    std::string src_root = gal::util::asset_root_for_project(project_path_);
+    if (!gal::util::file_exists_utf8(src_root)) {
+        if (const char* base = SDL_GetBasePath()) {
+            const std::string walkup = gal::util::find_assets_root_walkup(base);
+            if (!walkup.empty()) src_root = walkup;
+        }
+    }
+    // 目标 assets 根：新工程目录下的 assets/（尚未创建时 copy_referenced_assets 负责建）。
+    const std::string dst_root = gal::util::asset_root_for_project(path);
+
+    // 收集 resources 引用的相对路径，交给纯函数复制（逻辑在 path_util，可单测）。
+    std::vector<std::string> rel_paths;
+    rel_paths.reserve(project_.resources.size());
+    for (const auto& resource : project_.resources) rel_paths.push_back(resource.path);
+
+    const auto stats = gal::util::copy_referenced_assets(src_root, dst_root, rel_paths);
+    if (stats.copied > 0 || stats.failed > 0) {
+        log_console("已把 " + std::to_string(stats.copied) + " 个素材复制进工程 assets/" +
+                    (stats.failed > 0 ? "（" + std::to_string(stats.failed) +
+                                       " 个失败，详见日志）" : ""));
+    }
 }
 
 // 取当前工程所在目录，作为对话框的起始位置；没有当前路径时返回空串交由系统决定

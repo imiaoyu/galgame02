@@ -2692,6 +2692,59 @@ void test_choice_branching_template_paths() {
     }
 }
 
+// copy_referenced_assets：素材自包含复制的核心逻辑（保存工程时把依赖素材带进工程目录）。
+// 用临时目录真复制，验证 copied/skipped/failed 三态与「不覆盖已存在」契约。
+void test_copy_referenced_assets() {
+    namespace fs = std::filesystem;
+    // 临时源/目标目录（测试结束清理）。
+    const fs::path src = fs::temp_directory_path() / "gal_test_assets_src";
+    const fs::path dst = fs::temp_directory_path() / "gal_test_assets_dst";
+    std::error_code ec;
+    fs::remove_all(src, ec);
+    fs::remove_all(dst, ec);
+    fs::create_directories(src / "sub", ec);
+
+    // 源里放两个文件：一个带内容（会复制），一个目标已存在同内容（会 skip）。
+    const std::string file_a = "sub/ BG.png"; // 故意带空格+中文测试 u8path 安全
+    {
+        std::ofstream out(std::filesystem::u8path(gal::util::join_path(
+            src.string(), file_a)), std::ios::binary);
+        out << "IMAGE_A";
+    }
+    const std::string file_b = "same.mp3";
+    {
+        std::ofstream out(std::filesystem::u8path(gal::util::join_path(
+            src.string(), file_b)), std::ios::binary);
+        out << "AUDIO_B";
+    }
+    // 目标预先放一个同内容 file_b：应被判为 skip（内容相同）。
+    fs::create_directories(dst, ec);
+    {
+        std::ofstream out(std::filesystem::u8path(gal::util::join_path(
+            dst.string(), file_b)), std::ios::binary);
+        out << "AUDIO_B";
+    }
+
+    // 缺失的源文件：应计入 failed，且不抛异常、不阻断。
+    const auto stats = gal::util::copy_referenced_assets(
+        src.string(), dst.string(),
+        {file_a, file_b, "missing/none.png"});
+
+    CHECK(stats.copied == 1);  // file_a 被复制
+    CHECK(stats.skipped == 1); // file_b 内容相同被跳过
+    CHECK(stats.failed == 1);  // missing 计失败但不抛
+    // file_a 真的落到目标子目录（含中文/空格路径）。
+    CHECK(gal::util::file_exists_utf8(
+        gal::util::join_path(dst.string(), file_a)));
+
+    // 空源根 / 空目标根：安全返回全 0，不抛。
+    const auto empty_stats = gal::util::copy_referenced_assets("", dst.string(), {file_a});
+    CHECK(empty_stats.copied == 0 && empty_stats.failed == 0);
+
+    fs::remove_all(src, ec);
+    fs::remove_all(dst, ec);
+}
+
 int main() {
     test_asset_drawer_find_resource();
     test_asset_drawer_thumbnail_fallback();
@@ -2708,6 +2761,7 @@ int main() {
     test_multi_ending_template_paths();
     test_gallery_save_template_paths();
     test_choice_branching_template_paths();
+    test_copy_referenced_assets();
     test_save_load();
     test_ir_migration();
     test_utf8_resource_paths();

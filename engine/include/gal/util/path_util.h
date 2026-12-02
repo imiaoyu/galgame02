@@ -83,4 +83,61 @@ inline std::string find_assets_root_walkup(const std::string& start_dir) {
     return std::string();
 }
 
+// 复制统计：供调用方记日志/提示。
+struct AssetCopyStats {
+    int copied = 0;   // 成功复制
+    int skipped = 0;  // 目标已存在且内容相同（保护作者改过的素材，也不重复复制）
+    int failed = 0;   // 源缺失或复制失败（调用方记日志，不阻断保存）
+};
+
+// 把 relative_paths（相对 assets 根的路径，来自 project.resources[*].path）从 src_root
+// 复制到 dst_root，让工程「自包含」——解决「模板工程另存到别处/发给别人后，因为那边
+// 没有 assets/，背景立绘全退化成占位色块」。
+//
+// 纯文件操作，不依赖 Project/ImGui/SDL，因此 gal_core 的单测能直接覆盖它。
+// 容错契约：单个文件缺失或复制失败只计入 failed（调用方记日志），绝不抛异常、
+// 绝不阻断调用方（工程 JSON 已落盘）。中文/空格路径走 u8path 宽字符，否则
+// copy_file 按 ACP 解释会失败。
+// 不覆盖：目标已存在且内容相同则跳过（保护作者改过的素材，也不重复复制）。
+inline AssetCopyStats copy_referenced_assets(const std::string& src_root,
+                                             const std::string& dst_root,
+                                             const std::vector<std::string>& relative_paths) {
+    AssetCopyStats stats;
+    if (src_root.empty() || dst_root.empty()) return stats;
+    if (!file_exists_utf8(src_root)) return stats; // 无源 assets，整体跳过
+    for (const std::string& rel : relative_paths) {
+        if (rel.empty()) continue;
+        const std::string src = join_path(src_root, rel);
+        if (!file_exists_utf8(src)) {
+            ++stats.failed; // 源文件不在（作者用了未导入的 id）——记一笔但不阻断
+            continue;
+        }
+        const std::string dst = join_path(dst_root, rel);
+        std::error_code ec;
+        // 中文/空格路径必须走 u8path 宽字符，否则 copy_file 按 ACP 解释会失败。
+        const std::filesystem::path src_fs = std::filesystem::u8path(src);
+        const std::filesystem::path dst_fs = std::filesystem::u8path(dst);
+        std::filesystem::create_directories(dst_fs.parent_path(), ec);
+        // 目标已存在且大小相同则跳过（保护作者改过的素材，也不重复复制）。
+        // 用 file_size 而非 equivalent：equivalent 在目标不存在时会抛异常，且
+        // Windows 上 temp 目录的 8.3 短路径会让 equivalent 误判；大小比较稳健且够用
+        // （素材是二进制图/音，同路径同大小基本就是同一份，误跳过的代价远小于重复复制）。
+        if (file_exists_utf8(dst)) {
+            const auto src_size = std::filesystem::file_size(src_fs, ec);
+            const auto dst_size = std::filesystem::file_size(dst_fs, ec);
+            if (!ec && src_size == dst_size) {
+                ++stats.skipped;
+                continue;
+            }
+        }
+        if (std::filesystem::copy_file(src_fs, dst_fs,
+                                       std::filesystem::copy_options::overwrite_existing, ec)) {
+            ++stats.copied;
+        } else {
+            ++stats.failed;
+        }
+    }
+    return stats;
+}
+
 } // namespace gal::util

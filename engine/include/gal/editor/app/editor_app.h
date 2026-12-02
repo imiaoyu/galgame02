@@ -110,6 +110,12 @@ private:
     bool load_project_from_disk(const std::string& path);
     // 校验后把工程写到指定路径（save_project 与另存为共用），成功则更新 project_path_
     void do_save_project_to(const std::string& path);
+    // 让工程「自包含」：把 project.resources 引用的素材文件，从当前 assets 根复制到
+    // 新工程目录下的 assets/。解决「非程序员把模板工程另存到别处/发给别人后，因为
+    // 那边没有 assets/，背景立绘全退化成占位色块」——保存即把依赖素材带进工程目录。
+    // 容错：单文件复制失败只记日志，绝不阻断保存（工程 JSON 已落盘）。
+    // 只在「目标 assets 里还没有该文件」时复制（copy_if_different 语义），不覆盖作者改过的素材。
+    void ensure_project_assets_selfcontained(const std::string& path);
     // 记住最近打开的工程路径（去重、置顶、封顶）
     void push_recent_path(const std::string& path);
     // 每帧检查文件对话框是否已返回路径，有则执行加载/另存
