@@ -180,4 +180,9 @@ Project make_empty_project(const std::string& name,
                            const std::string& scene_title,
                            bool create_opening_say = false);
 
+// 多结局模板：一个可直接改的「好感度 → 3 结局」分支骨架，供新建工程向导选用。
+// 演示 GAL 分支的灵魂——用 SetVariable 累积好感度、两级 Condition 按阈值把
+// 三个结局串起来、各结局 End 收尾。作者从"改一个已经能跑通的成品"起步。
+Project make_multi_ending_template();
+
 } // namespace gal::ir

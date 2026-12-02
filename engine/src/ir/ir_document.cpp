@@ -598,4 +598,196 @@ Project make_empty_project(const std::string& name,
     return p;
 }
 
+// 多结局模板：一个可直接改的「好感度 → 3 结局」分支骨架。
+// 目标作者：没做过 GAL 的非程序员。它演示三件新手最容易卡住的事——
+//   1) 用 SetVariable 累积好感度、Condition 按阈值分流（GAL 分支的灵魂）；
+//   2) 多个结局节点各自 End 收尾，而不是所有分支挤在一个节点里；
+//   3) 选项既可以直接跳转（本模板用变量累积，更能体现"选择有后果"）。
+// 作者从"改一个已经能跑通的成品"起步：把对白换成自己的故事、调阈值、
+// 增删选项即可，节点图打开就是一张完整的分支图。
+Project make_multi_ending_template() {
+    Project p;
+    p.name = "多结局模板";
+    p.version = "1.0";
+    p.entry_scene = "main";
+    // 好感度从 0 起，两个选项各 +1，最终 0/1/2 对应三个结局。
+    p.initial_variables["affection"] = "0";
+
+    // 两个占位角色：name 与对白 speaker 完全一致（speaker 存的是显示名，见 Character 注释）。
+    p.characters = {
+        {"heroine", "她", "#ff6f91", "", "女主角。把对白里的「她」换成你的角色。"},
+        {"protagonist", "我", "#6fa8ff", "", "主角。玩家视角。"},
+    };
+
+    Scene scene;
+    scene.id = "main";
+    scene.title = "多结局故事";
+    scene.entry_node = "node_01";
+
+    // 局部辅助：选项（text + 跳转目标）与条件（表达式 + 真/假分支），减少样板。
+    auto choice = [](const std::string& text, const std::string& target) {
+        ir::Choice c;
+        c.text = text;
+        c.target_node = target;
+        return c;
+    };
+    auto condition = [](const std::string& expression, const std::string& t,
+                        const std::string& f) {
+        Action a = act(ActionType::Condition);
+        a.expression = expression;
+        a.true_node = t;
+        a.false_node = f;
+        return a;
+    };
+
+    // node_01 开场：铺背景 / 音乐 / 立绘，给两句示范对白。
+    Node n1;
+    n1.id = "node_01";
+    n1.title = "开场";
+    n1.editor_x = 0.0f;
+    n1.editor_y = 0.0f;
+    n1.actions = {
+        bg("bg_cafe"),
+        audio("bgm", "play", "bgm_main"),
+        sprite("sprite_her", "right", 600),
+        say("我", "放学后的咖啡店，她坐在靠窗的位置。"),
+        say("她", "你来了。今天……有件事想跟你说。"),
+        jump("node_02"),
+    };
+
+    // node_02 第二个选择（核心分支）：三个选项各跳到一个「加分」节点，
+    // 分别给 affection 加 2 / 1 / 0。这样最终 0/1/2 三档都能触发，三个结局都可达。
+    // （第一个选择 node_02 的两个选项先都汇到 node_03，让作者看到"先汇流再分岔"的画法。）
+    Node n2;
+    n2.id = "node_02";
+    n2.title = "选择 · 回应她";
+    n2.editor_x = 340.0f;
+    n2.editor_y = 0.0f;
+    n2.actions = {
+        say("我", "我深吸一口气，准备开口。"),
+        act(ActionType::Choice),
+    };
+    n2.actions.back().choices = {choice("认真听她说", "node_03"),
+                                 choice("开玩笑岔开", "node_03")};
+
+    // node_03 第一个选择之后、第二个选择之前的过渡：推进剧情到雨中场景。
+    Node n3;
+    n3.id = "node_03";
+    n3.title = "雨中的告白";
+    n3.editor_x = 680.0f;
+    n3.editor_y = 0.0f;
+    n3.actions = {
+        bg("bg_rain"),
+        audio("sfx", "play", "se_rain"),
+        say("她", "其实……我一直想找个人，在雨天里并肩走一段。"),
+        say("我", "雨声里，她等着我的回答。"),
+        act(ActionType::Choice),
+    };
+    n3.actions.back().choices = {choice("握住她的手", "node_04"),
+                                 choice("沉默不语", "node_05"),
+                                 choice("转身离开", "node_06")};
+
+    // 三个「加分」节点：分别给 affection 加 2 / 1 / 0，再全部汇流到 node_07 分流。
+    // 这就是"选择有后果"：三个选项走到不同的加分节点，最终好感度 0/1/2 各对应一个结局。
+    Node n4;
+    n4.id = "node_04";
+    n4.title = "加分 · +2（握住她的手）";
+    n4.editor_x = 1020.0f;
+    n4.editor_y = -160.0f;
+    n4.actions = {
+        set_var("affection", "2"),
+        say("我", "我握住了她的手。她的手心，比雨还凉，却慢慢暖了起来。"),
+        jump("node_07"),
+    };
+
+    Node n5;
+    n5.id = "node_05";
+    n5.title = "加分 · +1（沉默不语）";
+    n5.editor_x = 1020.0f;
+    n5.editor_y = 0.0f;
+    n5.actions = {
+        set_var("affection", "1"),
+        say("我", "我什么也没说。有些话，卡在喉咙里，怎么也吐不出来。"),
+        jump("node_07"),
+    };
+
+    Node n6;
+    n6.id = "node_06";
+    n6.title = "加分 · +0（转身离开）";
+    n6.editor_x = 1020.0f;
+    n6.editor_y = 160.0f;
+    n6.actions = {
+        set_var("affection", "0"),
+        say("我", "我转过身，撑开伞，走进了雨里。"),
+        jump("node_07"),
+    };
+
+    // node_05 分流：affection >= 2 走好结局，否则再判 >= 1 走普通结局，其余坏结局。
+    // 说明：node_03 已 +1，node_04 的选项若要真正影响结局，可在各选项后各加一个
+    // SetVariable（如把"握住她的手"后再 +1）。模板保持最简，作者按需扩展。
+    // node_07 分流：两级 Condition 按 affection 阈值把三个结局串起来。
+    // affection 是 0/1/2 三档：>=2 走结局 A；否则 >=1 走结局 B；都不满足走结局 C。
+    // 用两个 Condition 而不是一个多路开关，是因为引擎的 Condition 只有真/假两个出口——
+    // 这正是要教作者的关键：多路分支靠 Condition 串联（真出口进结局，假出口再判下一个阈值）。
+    Node n7;
+    n7.id = "node_07";
+    n7.title = "好感度分流";
+    n7.editor_x = 1360.0f;
+    n7.editor_y = 0.0f;
+    n7.actions = {
+        condition("affection >= 2", "node_08", "node_09"),
+    };
+
+    // node_08 结局 A（好结局，affection == 2）：真结局，内容最丰满。
+    Node n8;
+    n8.id = "node_08";
+    n8.title = "结局 A · 雨过天晴";
+    n8.editor_x = 1700.0f;
+    n8.editor_y = -160.0f;
+    n8.actions = {
+        audio("bgm", "play", "bgm_main"),
+        say("她", "雨停了。你握着我的手，一直没有松开。"),
+        say("我", "以后每一天，我都想这样走回去。"),
+        act(ActionType::End),
+    };
+
+    // node_09 二次分流：到这里的 affection < 2，再判 >= 1 分结局 B / 结局 C。
+    Node n9;
+    n9.id = "node_09";
+    n9.title = "好感度二次分流";
+    n9.editor_x = 1360.0f;
+    n9.editor_y = 160.0f;
+    n9.actions = {
+        condition("affection >= 1", "node_10", "node_11"),
+    };
+
+    // node_10 结局 B（普通结局，affection == 1）。
+    Node n10;
+    n10.id = "node_10";
+    n10.title = "结局 B · 平行的雨";
+    n10.editor_x = 1700.0f;
+    n10.editor_y = 160.0f;
+    n10.actions = {
+        say("她", "雨停了，我们也到了岔路口。"),
+        say("我", "也许下次，我会更勇敢一点。"),
+        act(ActionType::End),
+    };
+
+    // node_11 结局 C（坏结局，affection == 0）。
+    Node n11;
+    n11.id = "node_11";
+    n11.title = "结局 C · 各自的伞";
+    n11.editor_x = 1700.0f;
+    n11.editor_y = 320.0f;
+    n11.actions = {
+        say("她", "雨还在下。我们撑着各自的伞，走散在人群里。"),
+        say("我", "有些话，终究没能说出口。"),
+        act(ActionType::End),
+    };
+
+    scene.nodes = {n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11};
+    p.scenes.push_back(std::move(scene));
+    return p;
+}
+
 } // namespace gal::ir

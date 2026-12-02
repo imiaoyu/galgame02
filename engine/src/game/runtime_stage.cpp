@@ -2157,7 +2157,9 @@ void RuntimeStage::draw() {
         // 先扫描出运行时真正要画的按钮下标，再让这些按钮重新均分整条栏（不给 Back
         // 留空格）。skip 集合与等分 count（draw_count）必须一致，否则矩形会错位。
         // 设计器「界面设计」预览不走这里（仍显示完整 12 项，供作者配置）。
-        int draw_indices[gal::ui::hud_button_count()];
+        // draw_indices 容量取固定上限（按钮数由数据决定，内置默认 12 项，64 富余）。
+        // 不能用 hud_button_count() 做数组长度——它是运行时函数，不是编译期常量。
+        int draw_indices[64];
         int draw_count = 0;
         for (int i = 0; i < count; ++i) {
             if (gal::ui::hud_button_runtime_hidden(gal::ui::hud_button_action(layout, i)))

@@ -1672,7 +1672,9 @@ void UiDesignerPanel::draw_stage(core::AppContext& context) {
             // 与运行时一致：预览也跳过「返回」（运行时 hud_button_runtime_hidden
             // 会隐藏它），其余按钮重新等分——否则预览 12 格、实机 11 格，位置错位。
             const int bar_count = gal::ui::hud_button_count(layout);
-            int draw_indices[bar_count > 0 ? bar_count : 1];
+            // draw_indices 容量取固定上限（按钮数由数据决定，内置默认 12 项，64 富余）；
+            // 不能用 hud_button_count() 做数组长度——它是运行时函数，不是编译期常量。
+            int draw_indices[64];
             int draw_count = 0;
             for (int b = 0; b < bar_count; ++b) {
                 if (gal::ui::hud_button_runtime_hidden(gal::ui::hud_button_action(layout, b)))

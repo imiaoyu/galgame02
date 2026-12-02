@@ -915,10 +915,18 @@ void EditorApp::open_new_project_wizard() {
 }
 
 void EditorApp::create_new_project(const std::string& name, const std::string& scene_title,
-                                   bool opening_say) {
-    // 生成空白但结构完整的工程：entry_scene + 一个初始场景 + 一个初始节点，
-    // characters/resources/initial_variables 空、ui 默认布局。
-    project_ = ir::make_empty_project(name, scene_title, opening_say);
+                                   bool opening_say, int template_index) {
+    // 按向导选的起始模板生成工程：
+    //   0 = 空白工程（原行为）：结构完整但内容空，由作者从零搭。
+    //   1 = 多结局模板：一张「好感度 → 3 结局」的完整分支图，作者改成自己的故事即可。
+    // 两者都走同一套 reset 流程，差别只在初始 IR 数据。
+    if (template_index == 1) {
+        project_ = ir::make_multi_ending_template();
+        // 模板自带工程名/场景名，但尊重作者在向导里填的名字。
+        if (!name.empty()) project_.name = name;
+    } else {
+        project_ = ir::make_empty_project(name, scene_title, opening_say);
+    }
     // 复用既有切换清理：退出游戏模式 + 推进 project_generation + 清命令历史 +
     // 重置选区 + 取消未提交的界面事务 + 注册资源（空表）。顺序与 load_project_from_disk
     // 完全一致，漏掉任一步都可能让撤销/面板写到旧工程的悬空指针。
@@ -949,15 +957,30 @@ void EditorApp::draw_new_project_wizard() {
         return;
     }
 
-    ImGui::TextDisabled("从零创建一个空白工程，结构与示例工程一致但内容为空。");
+    ImGui::TextDisabled("从零创建一个工程。可选空白起步，或用现成模板快速上手。");
     ImGui::Separator();
 
     ImGui::InputText("工程名", &new_project_name_);
     ImGui::InputText("初始场景名", &new_project_scene_);
     ImGui::SetItemTooltip("初始场景的显示名，内部 id 固定为 main。");
-    ImGui::Checkbox("创建开场对白示范", &new_project_opening_say_);
-    ImGui::SetItemTooltip("勾选后初始场景会有一句占位对白，打开编辑器就有内容可改。\n"
-                          "不勾则初始节点为空，由你从节点图右键新增指令。");
+
+    // 起始模板：空白 = 原行为；多结局 = 一张能跑通的分支图，改成自己的故事即可。
+    // 对非程序员这是最大的冷启动助力——不用面对空节点图不知所措。
+    const char* kTemplates[] = {"空白工程（从零搭）", "多结局模板（好感度→3 结局）"};
+    ImGui::Combo("起始模板", &new_project_template_, kTemplates, 2);
+    if (new_project_template_ == 1) {
+        ImGui::SetItemTooltip("自带一条完整的「选择→好感度→3 个结局」分支链，\n"
+                              "打开就能运行。把对白换成你的故事、调好感度阈值即可。");
+        // 模板已含完整对白，开场对白示范 checkbox 对它无意义，置灰。
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("创建开场对白示范", &new_project_opening_say_);
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("多结局模板自带对白，此选项不适用。");
+    } else {
+        ImGui::Checkbox("创建开场对白示范", &new_project_opening_say_);
+        ImGui::SetItemTooltip("勾选后初始场景会有一句占位对白，打开编辑器就有内容可改。\n"
+                              "不勾则初始节点为空，由你从节点图右键新增指令。");
+    }
 
     ImGui::Separator();
     if (ImGui::Button("创建", ImVec2(120, 0))) {
@@ -965,8 +988,9 @@ void EditorApp::draw_new_project_wizard() {
         const std::string name = new_project_name_;
         const std::string scene = new_project_scene_;
         const bool opening = new_project_opening_say_;
-        request_project_switch([this, name, scene, opening]() {
-            create_new_project(name, scene, opening);
+        const int tmpl = new_project_template_;
+        request_project_switch([this, name, scene, opening, tmpl]() {
+            create_new_project(name, scene, opening, tmpl);
             new_project_wizard_open_ = false;
         }, "新建工程");
         // 这里无论是否弹确认都关掉向导本身；若弹了确认门，确认后 execute_pending_switch 执行动作。

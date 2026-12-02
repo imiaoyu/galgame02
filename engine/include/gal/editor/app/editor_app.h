@@ -139,7 +139,7 @@ private:
     void open_new_project_wizard();
     void draw_new_project_wizard();
     void create_new_project(const std::string& name, const std::string& scene_title,
-                            bool opening_say);
+                            bool opening_say, int template_index = 0);
 
     // 导出向导：菜单入口打开模态弹窗，向导内「一键导出」走 run_export()。
     // 编辑器只负责校验 + 调 tools/export_player.py 子进程，不在 C++ 里重写打包。
@@ -247,6 +247,7 @@ private:
     std::string new_project_name_ = "未命名工程"; // 工程名，默认占位
     std::string new_project_scene_ = "第一幕";    // 初始场景显示名（id 固定为 main）
     bool new_project_opening_say_ = true;         // 是否给初始节点放一句可改的开场对白
+    int new_project_template_ = 0;                // 起始模板：0=空白工程，1=多结局模板
 
     // ---- 导出向导（一个模态弹窗：说明 + 校验 + 一键导出 + 打开文件夹）----
     // 打包逻辑全在 tools/export_player.py，编辑器只做「校验 + 调脚本 + 展示产物」。

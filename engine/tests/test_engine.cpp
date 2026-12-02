@@ -2559,6 +2559,65 @@ void test_asset_drawer_thumbnail_fallback() {
 
 } // namespace
 
+// 多结局模板：跑三条分支，验证三个结局都可达、好感度档位正确。
+// 这是"创作体验"的核心交付——模板必须是真能跑通的成品，而不是看着像。
+void test_multi_ending_template_paths() {
+    using gal::game::StoryRunner;
+    // 辅助：推进到遇到选项（pending_choices 非空）或剧情结束，带步数上限防死循环。
+    auto run_to_choice_or_end = [](StoryRunner& r) {
+        int steps = 0;
+        while (steps++ < 60) {
+            if (r.state().finished || !r.state().pending_choices.empty()) return;
+            r.advance();
+        }
+    };
+
+    // 路径1：第一个选项(0) → 第二个选项(0)「握住她的手」→ affection=2 → 结局 A。
+    {
+        gal::ir::Project project = gal::ir::make_multi_ending_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().pending_choices.size() == 2); // node_02 两个选项
+        CHECK(runner.choose(0));
+        run_to_choice_or_end(runner);
+        CHECK(runner.state().pending_choices.size() == 3); // node_03 三个选项
+        CHECK(runner.choose(0)); // 握住她的手 → +2
+        run_to_choice_or_end(runner);
+        CHECK(runner.variables().at("affection") == "2");
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == "node_08"); // 结局 A
+    }
+    // 路径2：「沉默不语」→ affection=1 → 结局 B。
+    {
+        gal::ir::Project project = gal::ir::make_multi_ending_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        run_to_choice_or_end(runner);
+        CHECK(runner.choose(0));
+        run_to_choice_or_end(runner);
+        CHECK(runner.choose(1)); // 沉默不语 → +1
+        run_to_choice_or_end(runner);
+        CHECK(runner.variables().at("affection") == "1");
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == "node_10"); // 结局 B
+    }
+    // 路径3：「转身离开」→ affection=0 → 结局 C。
+    {
+        gal::ir::Project project = gal::ir::make_multi_ending_template();
+        StoryRunner runner(project);
+        CHECK(runner.start());
+        run_to_choice_or_end(runner);
+        CHECK(runner.choose(0));
+        run_to_choice_or_end(runner);
+        CHECK(runner.choose(2)); // 转身离开 → +0
+        run_to_choice_or_end(runner);
+        CHECK(runner.variables().at("affection") == "0");
+        CHECK(runner.state().finished);
+        CHECK(runner.node_id() == "node_11"); // 结局 C
+    }
+}
+
 int main() {
     test_asset_drawer_find_resource();
     test_asset_drawer_thumbnail_fallback();
@@ -2572,6 +2631,7 @@ int main() {
     test_runner_basic();
     test_advance_to_choice();
     test_choice_branch_and_condition();
+    test_multi_ending_template_paths();
     test_save_load();
     test_ir_migration();
     test_utf8_resource_paths();
