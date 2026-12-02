@@ -21,6 +21,13 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // MultiByteToWideChar / _wfopen：中文路径宽字符打开
+#endif
+
 namespace png {
 
 inline uint32_t crc32(const uint8_t* data, size_t len) {
@@ -117,7 +124,21 @@ inline bool write_png(const std::string& path, int width, int height,
     write_chunk(png, "IDAT", z.data(), z.size());
     write_chunk(png, "IEND", nullptr, 0);
 
+    // 中文路径：窄字符 fopen 按 ACP 解释会打不开（写 PNG 失败）。
+    // Windows 走 _wfopen + MultiByteToWideChar 宽字符（自包含，零新依赖）；
+    // 其他平台 fopen 直接用（执行字符集即 UTF-8）。
+#ifdef _WIN32
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(),
+                                         static_cast<int>(path.size()), nullptr, 0);
+    std::wstring wpath(static_cast<std::size_t>(wlen > 0 ? wlen : 0), L'\0');
+    if (wlen > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                            &wpath[0], wlen);
+    }
+    FILE* f = wlen > 0 ? _wfopen(wpath.c_str(), L"wb") : nullptr;
+#else
     FILE* f = std::fopen(path.c_str(), "wb");
+#endif
     if (!f) { std::fprintf(stderr, "cannot open %s for write\n", path.c_str()); return false; }
     size_t w = std::fwrite(png.data(), 1, png.size(), f);
     std::fclose(f);
