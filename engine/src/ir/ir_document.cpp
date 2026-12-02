@@ -615,8 +615,20 @@ Project make_multi_ending_template() {
 
     // 两个占位角色：name 与对白 speaker 完全一致（speaker 存的是显示名，见 Character 注释）。
     p.characters = {
-        {"heroine", "她", "#ff6f91", "", "女主角。把对白里的「她」换成你的角色。"},
-        {"protagonist", "我", "#6fa8ff", "", "主角。玩家视角。"},
+        {"heroine", "她", "#ff6f91", "sprite_sakura", "女主角。把对白里的「她」换成你的角色。"},
+        {"protagonist", "我", "#6fa8ff", "sprite_protag", "主角。玩家视角。"},
+    };
+
+    // 复用示例工程已存在的资源 id（文件真实在 assets/ 里）：
+    // 这样模板开箱即用——校验不报「资源不存在」、缩略图能显示真图、F5 能直接跑。
+    // 作者替换成自己的素材时，在资源面板改这些条目或换 id 即可。
+    p.resources = {
+        {"bg_rooftop", "Background image/seitokai_hiru.jpg", "image"},
+        {"bg_rain", "Background image/seitokai_ame.jpg", "image"},
+        {"sprite_sakura", "Character/女主1/VirtualTiesCharacter_01.png", "image"},
+        {"sprite_protag", "Character/女主2/VirtualTiesCharacter_05.png", "image"},
+        {"bgm_main", "Backmusic/yume.mp3", "audio"},
+        {"se_rain", "Backmusic/natsunokiri.mp3", "audio"},
     };
 
     Scene scene;
@@ -647,9 +659,9 @@ Project make_multi_ending_template() {
     n1.editor_x = 0.0f;
     n1.editor_y = 0.0f;
     n1.actions = {
-        bg("bg_cafe"),
+        bg("bg_rooftop"),
         audio("bgm", "play", "bgm_main"),
-        sprite("sprite_her", "right", 600),
+        sprite("sprite_sakura", "right", 600),
         say("我", "放学后的咖啡店，她坐在靠窗的位置。"),
         say("她", "你来了。今天……有件事想跟你说。"),
         jump("node_02"),
