@@ -2227,6 +2227,50 @@ void test_viewport_cull() {
     CHECK(!rect_intersects_viewport(801.0f, 0.0f, 900.0f, 100.0f, vp, 0.0f)); // 完全越过右边界
 }
 
+// 剧本快速录入（第 3 档）的解析：把粘贴的 `角色：台词` 文本拆成 Say 条目。
+// 这是批量生成的地基——格式解析错会直接生成错误对白，故逐格式验证。
+void test_parse_script_lines() {
+    using gal::editor::core::parse_script_lines;
+
+    // 基础：中英文冒号都认，speaker / text 正确切分。
+    {
+        const auto lines = parse_script_lines("樱：今天天气真好\n绫:是啊");
+        CHECK(lines.size() == 2);
+        if (lines.size() == 2) {
+            CHECK(lines[0].speaker == "樱");
+            CHECK(lines[0].text == "今天天气真好");
+            CHECK(lines[1].speaker == "绫");
+            CHECK(lines[1].text == "是啊");
+        }
+    }
+
+    // 空行跳过；# 注释跳过；无冒号整行当旁白（speaker 空）。
+    {
+        const auto lines = parse_script_lines("樱：第一句\n\n# 这是注释\n纯旁白没有冒号");
+        CHECK(lines.size() == 2);
+        if (lines.size() == 2) {
+            CHECK(lines[0].speaker == "樱");
+            CHECK(lines[0].text == "第一句");
+            CHECK(lines[1].speaker.empty()); // 旁白无 speaker
+            CHECK(lines[1].text == "纯旁白没有冒号");
+        }
+    }
+
+    // 说话人尾随空格、台词前导空格都被清理；台词为空（只有说话人）跳过。
+    {
+        const auto lines = parse_script_lines("樱 ： 带空格的台词\n绫：");
+        CHECK(lines.size() == 1);
+        if (lines.size() == 1) {
+            CHECK(lines[0].speaker == "樱"); // 尾随空格已去掉
+            CHECK(lines[0].text == "带空格的台词"); // 前导空格已去掉
+        }
+    }
+
+    // 空字符串 / 全注释 -> 空结果。
+    CHECK(parse_script_lines("").empty());
+    CHECK(parse_script_lines("# 只有注释\n\n# 另一条").empty());
+}
+
 // 批量删除引用统计：待删集合之外、仍留在场景里的节点指向这批节点的引用条数。
 // 示例工程的引用图：node_01→node_02、node_02 选项→{node_03,node_04}、
 // node_04 条件→{node_05,node_06}。每个场景块用一份全新副本，避免前一块的改动污染后一块。
@@ -2809,6 +2853,7 @@ int main() {
     test_bgm_crossfade_gain();
     test_marquee_hit();
     test_viewport_cull();
+    test_parse_script_lines();
     test_batch_delete_ref_count();
     test_search_filter();
     test_link_endpoint_retarget();

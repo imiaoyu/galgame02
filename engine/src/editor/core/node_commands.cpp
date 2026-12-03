@@ -180,6 +180,49 @@ bool MoveNodesCommand::undo() {
     return true;
 }
 
+// ---- 批量改父节点（成组折叠）----
+SetNodesParentCommand::SetNodesParentCommand(ir::Scene* scene,
+                                             std::vector<std::size_t> indices,
+                                             std::string parent_id)
+    : scene_(scene), indices_(std::move(indices)), parent_id_(std::move(parent_id)) {
+    std::sort(indices_.begin(), indices_.end());
+    indices_.erase(std::unique(indices_.begin(), indices_.end()), indices_.end());
+}
+
+std::string SetNodesParentCommand::label() const {
+    return parent_id_.empty() ? "移出分组" : "成组到父节点";
+}
+
+bool SetNodesParentCommand::execute() {
+    if (scene_ == nullptr || indices_.empty()) return false;
+    for (std::size_t index : indices_) {
+        if (index >= scene_->nodes.size()) return false;
+    }
+    // 首次执行时捕获旧 parent_id（命令可能被 redo 复用，只在未捕获时记一次）。
+    if (!captured_) {
+        old_parents_.clear();
+        for (std::size_t index : indices_) {
+            old_parents_.push_back(scene_->nodes[index].parent_id);
+        }
+        captured_ = true;
+    }
+    for (std::size_t index : indices_) {
+        scene_->nodes[index].parent_id = parent_id_;
+    }
+    return true;
+}
+
+bool SetNodesParentCommand::undo() {
+    if (scene_ == nullptr || !captured_ || old_parents_.size() != indices_.size()) return false;
+    for (std::size_t i = 0; i < indices_.size(); ++i) {
+        if (indices_[i] >= scene_->nodes.size()) return false;
+    }
+    for (std::size_t i = 0; i < indices_.size(); ++i) {
+        scene_->nodes[indices_[i]].parent_id = old_parents_[i];
+    }
+    return true;
+}
+
 // 读取一条引用当前位置的值（与 RemoveNodeCommand 同口径：按类别取字段）。
 namespace {
 

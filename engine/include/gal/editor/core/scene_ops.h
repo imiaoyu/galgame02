@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace gal::editor::core {
 
@@ -58,5 +59,21 @@ ir::Node make_node(ir::ActionType type, const ir::Scene& scene, float editor_x, 
 // 直接 append 会让新指令排在 End/Jump 之后，运行时永远执行不到——这是
 // "给节点加个背景却没生效"的典型原因。
 std::size_t action_append_position(const ir::Node& node);
+
+// ---- 剧本快速录入（大量对话工作流，第 3 档核心）----
+// 把作者粘贴的剧本文本解析成一条条 Say 数据，供批量生成节点用。
+//
+// 每行格式：`角色：台词` 或 `角色:台词`（中英文冒号都认）。允许：
+//   - 空行 / 纯空白行：跳过
+//   - `#` 开头：注释，跳过
+//   - 无冒号的行：整行当作旁白（speaker 为空），仍生成一条 Say
+// 解析是纯函数：不碰 IR、不发命令，只产出数据；批量生成节点由调用方走命令总线。
+struct ParsedLine {
+    std::string speaker; // 说话人显示名（旁白为空）
+    std::string text;    // 台词正文
+};
+
+// 解析多行剧本文本，跳过空行与注释，返回有效的 Say 条目列表。
+std::vector<ParsedLine> parse_script_lines(const std::string& script);
 
 } // namespace gal::editor::core

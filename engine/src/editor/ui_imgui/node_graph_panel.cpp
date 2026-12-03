@@ -34,6 +34,7 @@ constexpr const char* kContextPopup = "node_graph_context_menu";
 constexpr const char* kNewNodePopup = "node_graph_new_node_menu";
 constexpr const char* kLinkTargetPopup = "node_graph_link_target_menu";
 constexpr const char* kRetargetPopup = "node_graph_retarget_menu";
+constexpr const char* kScriptImportPopup = "node_graph_script_import";
 
 // 危险操作统一用红色文字提示（不依赖主题，保证"删除"始终醒目）。
 const ImVec4 kDangerColor(1.0f, 0.40f, 0.40f, 1.0f);
@@ -157,6 +158,24 @@ void dispatch_duplicate_node(gal::ir::Scene& scene, std::size_t index, core::App
     copy.editor_y += 48.0f;
     context.commands.dispatch(std::make_unique<core::AddNodeCommand>(&scene, std::move(copy),
                                                                     &context.selection));
+}
+
+// 选区 -> 当前场景节点下标（成组 / 批量操作用）。按 node_id 反查而不是直接信任
+// EntityId：即使选区存的是旧下标，也只会命中"现在仍然存在的那些节点"。
+std::vector<std::size_t> selected_node_indices(const gal::ir::Scene& scene,
+                                                const core::AppContext& context) {
+    std::unordered_set<std::string> ids;
+    for (core::EntityId id : context.selection.ids()) {
+        std::size_t index = 0;
+        if (core::entity_to_node_index(id, &index) && index < scene.nodes.size()) {
+            ids.insert(scene.nodes[index].id);
+        }
+    }
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < scene.nodes.size(); ++i) {
+        if (ids.count(scene.nodes[i].id) != 0) out.push_back(i);
+    }
+    return out;
 }
 
 // 新增节点菜单：直接遍历 action_meta，新增 ActionType 时这里自动跟上。
@@ -903,6 +922,70 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         pan_x_ = 0.0f;
         pan_y_ = 0.0f;
         zoom_ = 1.0f;
+    }
+
+    // ---- 成组（大量对话工作流，第 2 档）：把选中节点收进一个新建的组容器节点下 ----
+    // 顶层画布只显示组节点，双击进子层才看到组员。组节点落在当前层（parent_id 跟随
+    // current_parent_id_），两条命令（建组 + 改组员归属）各自入历史，可分别撤销。
+    // 组容器用 Say 空节点：它只是层级画布的"抽屉把手"，运行时不被引用就不执行。
+    const auto group_selected = [&](std::vector<std::size_t> members) {
+        if (members.empty() || scene == nullptr) return;
+        // 组员的世界包围盒中心：组节点落在组员中间，视觉上"包住"它们。
+        float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+        bool first = true;
+        for (std::size_t index : members) {
+            if (index >= scene->nodes.size()) continue;
+            const gal::ir::Node& n = scene->nodes[index];
+            if (first) {
+                min_x = max_x = n.editor_x;
+                min_y = max_y = n.editor_y;
+                first = false;
+            } else {
+                min_x = std::min(min_x, n.editor_x);
+                min_y = std::min(min_y, n.editor_y);
+                max_x = std::max(max_x, n.editor_x);
+                max_y = std::max(max_y, n.editor_y);
+            }
+        }
+        if (first) return; // 组员下标全越界（选区失效）
+
+        // 建组前记录已有节点 id：建组后 diff 出新增的那个，就是组节点（比按 title
+        // 反查可靠——场景里可能本来就有叫"分组"的节点）。
+        std::unordered_set<std::string> before_ids;
+        for (const gal::ir::Node& n : scene->nodes) before_ids.insert(n.id);
+
+        gal::ir::Node group = core::make_node(gal::ir::ActionType::Say, *scene,
+                                              (min_x + max_x) * 0.5f, (min_y + max_y) * 0.5f);
+        group.title = "分组";
+        group.parent_id = current_parent_id_;
+        context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(group),
+                                                                        &context.selection));
+
+        // diff 出新建的组节点 id。
+        std::string group_id;
+        for (const gal::ir::Node& n : scene->nodes) {
+            if (before_ids.count(n.id) == 0) {
+                group_id = n.id;
+                break;
+            }
+        }
+        if (group_id.empty()) return; // 建组命令没生效（理论上不发生）
+
+        context.commands.dispatch(
+            std::make_unique<core::SetNodesParentCommand>(scene, std::move(members), group_id));
+    };
+
+    {
+        const std::vector<std::size_t> selected = selected_node_indices(*scene, context);
+        // 至少选中 1 个节点才能成组（按钮始终可见，选区为空时点了无副作用）。
+        if (toolbar_button("成组") && !selected.empty()) {
+            group_selected(selected);
+        }
+    }
+
+    // ---- 剧本导入（大量对话工作流，第 3 档）：粘贴 `角色：台词` 批量生成 Say 节点 ----
+    if (toolbar_button("剧本导入")) {
+        ImGui::OpenPopup(kScriptImportPopup);
     }
 
     char zoom_buf[32];
@@ -2214,6 +2297,107 @@ void NodeGraphPanel::draw(core::AppContext& context) {
             }
         }
         ImGui::EndPopup();
+    }
+
+    // ---- 剧本导入弹窗（大量对话工作流，第 3 档）----
+    // 粘贴 `角色：台词` 文本 -> 每行生成一个 Say 节点 -> 顺序 Jump 连线 -> 可选归入新组。
+    // 全程走命令总线（AddNodeCommand / AppendActionCommand / SetActionFieldCommand /
+    // SetNodesParentCommand），整批可撤销。归入新组时顶层只显示一个"分组"节点，双击进组。
+    if (ImGui::BeginPopupModal(kScriptImportPopup, nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("每行一条对白，格式：角色：台词（中英文冒号均可）");
+        ImGui::TextDisabled("空行 / # 开头的注释会被跳过；无冒号的行当作旁白。");
+        ImGui::Separator();
+
+        // 多行输入缓冲（跨帧保留，关闭弹窗不清，方便反复调整再生成）。
+        ImGui::InputTextMultiline("##script_text", &script_text_, ImVec2(520.0f, 260.0f));
+
+        const std::vector<core::ParsedLine> parsed =
+            scene == nullptr ? std::vector<core::ParsedLine>{}
+                             : core::parse_script_lines(script_text_);
+        ImGui::Text("解析出 %d 条对白", static_cast<int>(parsed.size()));
+
+        ImGui::Checkbox("归入新建分组（顶层只显示组，双击进组看细节）",
+                        &script_import_into_group_);
+
+        const bool can_import = scene != nullptr && !parsed.empty();
+        if (!can_import) ImGui::BeginDisabled();
+        if (ImGui::Button("生成节点", ImVec2(120.0f, 0.0f)) && can_import) {
+            import_script_nodes(context, parsed);
+            ImGui::CloseCurrentPopup();
+        }
+        if (!can_import) ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("清空", ImVec2(80.0f, 0.0f))) {
+            script_text_.clear();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+// ---- 剧本导入（大量对话工作流，第 3 档）----
+// 把解析好的对白批量生成 Say 节点：每条对白一个节点，相邻节点用 Jump 顺序连成主线，
+// 可选把整批收进一个新建的"分组"节点下（顶层只显示组，双击进组看细节）。
+//
+// 全程走命令总线（AddNodeCommand / AppendActionCommand / SetActionFieldCommand），
+// 整批可撤销。节点按 5 列网格铺开，落在画布当前视图中心附近。
+//
+// 注意：生成的 Say 节点不带 End 收口，末节点也不连下一跳——留给作者手动接分支/结局，
+// 避免导入即"锁死"成一条直线无法改。
+void NodeGraphPanel::import_script_nodes(core::AppContext& context,
+                                         const std::vector<core::ParsedLine>& lines) {
+    gal::ir::Scene* scene = current_scene(context);
+    if (scene == nullptr || lines.empty()) return;
+
+    // 生成起点：当前视图中心（canvas_w_/canvas_h_ 是上一帧画布尺寸）。
+    const float origin_x = canvas_w_ * 0.5f / zoom_ - pan_x_ - kNodeWidth * 0.5f;
+    const float origin_y = canvas_h_ * 0.5f / zoom_ - pan_y_ - kNodeHeight * 0.5f;
+
+    // 可选：建一个"分组"容器节点，整批 Say 挂它下面。识别组节点用"建组前记录已有 id、
+    // 建组后 diff 出新增 id"——不能按 title=="分组" 反查，场景里可能本来就有同名节点。
+    std::string group_id;
+    if (script_import_into_group_) {
+        std::unordered_set<std::string> before_ids;
+        for (const gal::ir::Node& n : scene->nodes) before_ids.insert(n.id);
+
+        gal::ir::Node group = core::make_node(gal::ir::ActionType::Say, *scene,
+                                              origin_x, origin_y - kNodeHeight - 32.0f);
+        group.title = "分组";
+        group.parent_id = current_parent_id_;
+        context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(group),
+                                                                        &context.selection));
+        for (const gal::ir::Node& n : scene->nodes) {
+            if (before_ids.count(n.id) == 0) {
+                group_id = n.id;
+                break;
+            }
+        }
+    }
+
+    // 批量建 Say 节点：按 5 列网格铺开。
+    constexpr int kCols = 5;
+    constexpr float kGridGapX = 48.0f;
+    constexpr float kGridGapY = 32.0f;
+    const std::size_t base = scene->nodes.size(); // 新节点从这条下标起 append
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const int col = static_cast<int>(i % kCols);
+        const int row = static_cast<int>(i / kCols);
+        const float x = origin_x + static_cast<float>(col) * (kNodeWidth + kGridGapX);
+        const float y = origin_y + static_cast<float>(row) * (kNodeHeight + kGridGapY);
+
+        gal::ir::Node node = core::make_node(gal::ir::ActionType::Say, *scene, x, y);
+        node.parent_id = group_id; // 不归组时 group_id 为空 = 顶层
+        node.actions.front().speaker = lines[i].speaker;
+        node.actions.front().text = lines[i].text;
+        node.title = lines[i].speaker.empty() ? std::string("旁白") : lines[i].speaker;
+        context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(node),
+                                                                        &context.selection));
+    }
+
+    // 相邻节点顺序连线：给每个非末节点补一条 Jump 指向下一个节点。
+    // 两步命令（先插空 Jump 到收口指令前，再写 target_node），与手动连线同一套、可撤销。
+    for (std::size_t i = base; i + 1 < scene->nodes.size() && i < base + lines.size() - 1; ++i) {
+        append_jump_and_link(context, *scene, i, i + 1);
     }
 }
 

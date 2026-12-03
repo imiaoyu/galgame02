@@ -96,6 +96,38 @@ private:
     float dy_ = 0.0f;
 };
 
+// 批量改父节点（成组折叠的基础）：把一批节点收进某个父节点（parent_id）下，
+// 顶层画布只显示父节点，双击进子层才看到这批节点。
+//
+// 为什么需要整批一条命令：成组是"选中 N 个节点 -> 归到一个组"的原子操作，
+// 循环派发会留下 N 条历史（Ctrl+Z 一次只还原一个），且中途状态是"一半进组一半没进"。
+// 这里记录每个节点的旧 parent_id，undo 时逐个写回。
+//
+// 约束：不校验 parent_id 是否真的存在（孤立层回落顶层由 node_visible 的回溯逻辑兜住，
+// 见节点图层级过滤），也不阻止把节点挂到自己身上——调用方保证语义，命令只负责可撤销地改字段。
+class SetNodesParentCommand : public Command {
+public:
+    // indices 为待改节点的 scene.nodes 下标，可乱序 / 可重复，内部排序去重。
+    SetNodesParentCommand(ir::Scene* scene, std::vector<std::size_t> indices,
+                          std::string parent_id);
+
+    std::string label() const override;
+    bool execute() override;
+    bool undo() override;
+
+    // 待改节点数（去重后），供 UI 提示。
+    std::size_t count() const { return indices_.size(); }
+
+private:
+    ir::Scene* scene_ = nullptr;
+    std::vector<std::size_t> indices_;   // 升序、去重
+    std::string parent_id_;              // 目标父节点 id（空串 = 回到顶层）
+
+    // 与 indices_ 平行：每个节点改前的旧 parent_id，undo 时按位写回。
+    std::vector<std::string> old_parents_;
+    bool captured_ = false;
+};
+
 // 批量删除：一次 dispatch 删掉多个节点，一条历史记录即可整体撤销。
 // 循环派发 RemoveNodeCommand 会在历史里留下 N 条记录（Ctrl+Z 一次只还原一个），
 // 且中途的引用清理会互相看到"半删除"的场景；这里把整批当成一个原子操作。

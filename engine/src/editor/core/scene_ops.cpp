@@ -179,4 +179,69 @@ std::size_t action_append_position(const ir::Node& node) {
     return pos;
 }
 
+// ---- 剧本快速录入：解析 `角色：台词` 文本 ----
+std::vector<ParsedLine> parse_script_lines(const std::string& script) {
+    std::vector<ParsedLine> out;
+    // 按行切分：兼容 \n 与 \r\n（作者可能从别处复制带 \r 的文本）。
+    std::size_t start = 0;
+    while (start <= script.size()) {
+        std::size_t end = script.find('\n', start);
+        if (end == std::string::npos) end = script.size();
+        std::string line = script.substr(start, end - start);
+        start = end + 1;
+
+        // 去掉首尾空白（含 \r）。空行跳过。
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        const auto last = line.find_last_not_of(" \t\r\n");
+        line = line.substr(first, last - first + 1);
+
+        // 注释行跳过。
+        if (line[0] == '#') continue;
+
+        // 找说话人分隔符：中英文冒号都认，取先出现者（按字节位置比较，UTF-8 中文冒号占 3 字节）。
+        const std::size_t cn = line.find("\xef\xbc\x9a"); // U+FF1A ：（UTF-8）
+        const std::size_t en = line.find(':');
+        std::size_t sep = std::string::npos;
+        if (cn != std::string::npos && en != std::string::npos) {
+            sep = std::min(cn, en);
+        } else {
+            sep = (cn != std::string::npos) ? cn : en;
+        }
+
+        ParsedLine parsed;
+        if (sep == std::string::npos) {
+            // 无冒号：整行当旁白（speaker 空），仍生成一条 Say。
+            parsed.text = line;
+        } else {
+            parsed.speaker = line.substr(0, sep);
+            // 去掉说话人尾随空白。
+            const auto sp_last = parsed.speaker.find_last_not_of(" \t");
+            if (sp_last == std::string::npos) {
+                parsed.speaker.clear();
+            } else {
+                parsed.speaker = parsed.speaker.substr(0, sp_last + 1);
+            }
+            // 台词从分隔符之后开始。中文冒号是 3 字节 UTF-8，英文冒号 1 字节，
+            // 按实际宽度跳过——否则 substr(sep+1) 会把中文冒号的残余字节带进台词。
+            const std::size_t sep_width = (sep == cn) ? 3 : 1;
+            std::string text = line.substr(sep + sep_width);
+            const auto t_first = text.find_first_not_of(" \t");
+            if (t_first == std::string::npos) {
+                text.clear();
+            } else {
+                text = text.substr(t_first);
+            }
+            parsed.text = text;
+        }
+
+        // 台词为空（只有说话人没内容）时跳过：空 Say 节点没有意义。
+        if (parsed.text.empty()) continue;
+        out.push_back(std::move(parsed));
+
+        if (start > script.size()) break;
+    }
+    return out;
+}
+
 } // namespace gal::editor::core

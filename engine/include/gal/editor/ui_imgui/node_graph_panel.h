@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gal/editor/core/app_context.h"
+#include "gal/editor/core/scene_ops.h"
 #include "gal/editor/panel/panel.h"
 #include "gal/editor/ui_imgui/node_link_edit.h"
 #include "gal/ir/ir_document.h"
@@ -208,6 +209,18 @@ private:
     // 两个出口指向不同目标时只有这一个是原目标的，直接改、不弹菜单。
     bool retarget_menu_pending_ = false;
     int retarget_dst_ = -1;         // 挂起改目标的落点节点下标（配合 retarget_menu_pending_）
+
+    // ---- 剧本导入（大量对话工作流，第 3 档）----
+    // 粘贴 `角色：台词` 文本，解析成 Say 节点批量生成。纯 UI 状态，不进 IR：
+    // script_text_ 是输入框缓冲（跨帧保留，关闭弹窗不清）。
+    bool script_import_open_ = false;      // 弹窗是否打开（配合 OpenPopup/BeginPopupModal）
+    std::string script_text_;              // 剧本输入缓冲
+    bool script_import_into_group_ = true; // 生成的节点是否归入一个新建的组
+
+    // 批量生成 Say 节点 + 顺序 Jump 连线 + 可选归入新组。成员函数：需要读视图状态
+    // （canvas_w_/zoom_/pan_）、当前层（current_parent_id_）与导入选项（上面三个）。
+    void import_script_nodes(core::AppContext& context,
+                             const std::vector<core::ParsedLine>& lines);
 };
 
 } // namespace gal::editor::ui_imgui
