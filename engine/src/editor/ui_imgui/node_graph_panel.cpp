@@ -160,10 +160,13 @@ void dispatch_duplicate_node(gal::ir::Scene& scene, std::size_t index, core::App
                                                                     &context.selection));
 }
 
-// 选区 -> 当前场景节点下标（成组 / 批量操作用）。按 node_id 反查而不是直接信任
-// EntityId：即使选区存的是旧下标，也只会命中"现在仍然存在的那些节点"。
-std::vector<std::size_t> selected_node_indices(const gal::ir::Scene& scene,
-                                                const core::AppContext& context) {
+// 选区 -> 当前场景节点 id 集合（成组 / 批量操作 / 绘制选中态共用）。
+// 按 node_id 反查而不是直接信任 EntityId：即使选区存的是旧下标，也只会命中
+// "现在仍然存在的那些节点"，不会误操作到别的节点上。
+// 这是"选区 EntityId -> node_id"的唯一实现，selected_node_indices 与 draw 的
+// selected_ids 都走它，避免同一换算散落多处。
+std::unordered_set<std::string> collect_selected_ids(const gal::ir::Scene& scene,
+                                                      const core::AppContext& context) {
     std::unordered_set<std::string> ids;
     for (core::EntityId id : context.selection.ids()) {
         std::size_t index = 0;
@@ -171,11 +174,41 @@ std::vector<std::size_t> selected_node_indices(const gal::ir::Scene& scene,
             ids.insert(scene.nodes[index].id);
         }
     }
+    return ids;
+}
+
+// 选区 -> 当前场景节点下标（成组等需要下标的批量操作用）。
+std::vector<std::size_t> selected_node_indices(const gal::ir::Scene& scene,
+                                                const core::AppContext& context) {
+    const std::unordered_set<std::string> ids = collect_selected_ids(scene, context);
     std::vector<std::size_t> out;
     for (std::size_t i = 0; i < scene.nodes.size(); ++i) {
         if (ids.count(scene.nodes[i].id) != 0) out.push_back(i);
     }
     return out;
+}
+
+// 建一个"分组"容器节点（层级画布的抽屉把手，Say 空壳，落在 anchor 处），返回其 id。
+// 成组与剧本导入共用——两处都需要"造一个组把一批节点收进去"。
+// 识别新建组节点用"建前记录已有 id、建后 diff 出新增 id"：比按 title=="分组" 反查可靠，
+// 场景里可能本来就有同名节点。注意 AddNodeCommand 会把选区切到组节点，调用方若需保留
+// 原选区（如成组后仍高亮组员）须自行恢复。
+std::string create_group_node(gal::ir::Scene& scene, core::AppContext& context,
+                              const std::string& parent_id, const ImVec2& anchor) {
+    std::unordered_set<std::string> before_ids;
+    for (const gal::ir::Node& n : scene.nodes) before_ids.insert(n.id);
+
+    gal::ir::Node group = core::make_node(gal::ir::ActionType::Say, scene,
+                                          anchor.x, anchor.y);
+    group.title = "分组";
+    group.parent_id = parent_id;
+    context.commands.dispatch(std::make_unique<core::AddNodeCommand>(&scene, std::move(group),
+                                                                    &context.selection));
+
+    for (const gal::ir::Node& n : scene.nodes) {
+        if (before_ids.count(n.id) == 0) return n.id; // diff 出新建的组节点
+    }
+    return std::string(); // 建组命令没生效（理论上不发生）
 }
 
 // 新增节点菜单：直接遍历 action_meta，新增 ActionType 时这里自动跟上。
@@ -949,30 +982,25 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         }
         if (first) return; // 组员下标全越界（选区失效）
 
-        // 建组前记录已有节点 id：建组后 diff 出新增的那个，就是组节点（比按 title
-        // 反查可靠——场景里可能本来就有叫"分组"的节点）。
-        std::unordered_set<std::string> before_ids;
-        for (const gal::ir::Node& n : scene->nodes) before_ids.insert(n.id);
-
-        gal::ir::Node group = core::make_node(gal::ir::ActionType::Say, *scene,
-                                              (min_x + max_x) * 0.5f, (min_y + max_y) * 0.5f);
-        group.title = "分组";
-        group.parent_id = current_parent_id_;
-        context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(group),
-                                                                        &context.selection));
-
-        // diff 出新建的组节点 id。
-        std::string group_id;
-        for (const gal::ir::Node& n : scene->nodes) {
-            if (before_ids.count(n.id) == 0) {
-                group_id = n.id;
-                break;
-            }
-        }
+        // 建组节点（复用 create_group_node：成组与剧本导入共用同一套"造组"逻辑）。
+        const std::string group_id =
+            create_group_node(*scene, context, current_parent_id_,
+                              ImVec2((min_x + max_x) * 0.5f, (min_y + max_y) * 0.5f));
         if (group_id.empty()) return; // 建组命令没生效（理论上不发生）
 
         context.commands.dispatch(
-            std::make_unique<core::SetNodesParentCommand>(scene, std::move(members), group_id));
+            std::make_unique<core::SetNodesParentCommand>(scene, members, group_id));
+
+        // 恢复组员选区：AddNodeCommand 建组时把选区切到了组节点，这里切回组员，
+        // 让用户仍看到"刚才哪些节点被收进了组"（组员此刻已归入子层，进组可见）。
+        // members 是建组前捕获的下标，建组是尾部追加、不改已有下标，仍然有效。
+        std::vector<core::EntityId> member_ids;
+        for (std::size_t index : members) {
+            if (index < scene->nodes.size()) {
+                member_ids.push_back(core::node_entity(index));
+            }
+        }
+        context.selection.set_many(std::move(member_ids));
     };
 
     {
@@ -1153,15 +1181,10 @@ void NodeGraphPanel::draw(core::AppContext& context) {
     // 存储口径仍是 SelectionModel 的 EntityId（下标 + 1），但绘制 / 命中判定一律先换算成
     // node_id 再比对，和单选时的 core::selected_node_id() 完全一致：节点增删 / 撤销让下标
     // 漂移后，高亮仍然套在同一个节点上，不会串到别的节点。
-    std::unordered_set<std::string> selected_ids;
-    if (scene != nullptr) {
-        for (core::EntityId id : context.selection.ids()) {
-            std::size_t index = 0;
-            if (core::entity_to_node_index(id, &index) && index < scene->nodes.size()) {
-                selected_ids.insert(scene->nodes[index].id);
-            }
-        }
-    }
+    // 换算走共享的 collect_selected_ids（与成组的 selected_node_indices 同一实现，不重复）。
+    std::unordered_set<std::string> selected_ids =
+        scene != nullptr ? collect_selected_ids(*scene, context)
+                         : std::unordered_set<std::string>{};
 
     // 选区 -> 当前 scene.nodes 下标（批量删除 / 批量拖动用）。
     // 按 node_id 反查而不是直接信任 EntityId：即使选区存的是旧下标，也只会命中
@@ -2353,25 +2376,12 @@ void NodeGraphPanel::import_script_nodes(core::AppContext& context,
     const float origin_x = canvas_w_ * 0.5f / zoom_ - pan_x_ - kNodeWidth * 0.5f;
     const float origin_y = canvas_h_ * 0.5f / zoom_ - pan_y_ - kNodeHeight * 0.5f;
 
-    // 可选：建一个"分组"容器节点，整批 Say 挂它下面。识别组节点用"建组前记录已有 id、
-    // 建组后 diff 出新增 id"——不能按 title=="分组" 反查，场景里可能本来就有同名节点。
+    // 可选：建一个"分组"容器节点，整批 Say 挂它下面。复用 create_group_node
+    // （与成组共用同一套"造组 + diff 出新增 id"逻辑，不重复）。
     std::string group_id;
     if (script_import_into_group_) {
-        std::unordered_set<std::string> before_ids;
-        for (const gal::ir::Node& n : scene->nodes) before_ids.insert(n.id);
-
-        gal::ir::Node group = core::make_node(gal::ir::ActionType::Say, *scene,
-                                              origin_x, origin_y - kNodeHeight - 32.0f);
-        group.title = "分组";
-        group.parent_id = current_parent_id_;
-        context.commands.dispatch(std::make_unique<core::AddNodeCommand>(scene, std::move(group),
-                                                                        &context.selection));
-        for (const gal::ir::Node& n : scene->nodes) {
-            if (before_ids.count(n.id) == 0) {
-                group_id = n.id;
-                break;
-            }
-        }
+        group_id = create_group_node(*scene, context, current_parent_id_,
+                                     ImVec2(origin_x, origin_y - kNodeHeight - 32.0f));
     }
 
     // 批量建 Say 节点：按 5 列网格铺开。
