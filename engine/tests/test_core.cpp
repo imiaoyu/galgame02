@@ -509,13 +509,24 @@ void test_expression() {
     CHECK(evaluator.evaluate("vertical", scope, &result) && result);
     CHECK(evaluator.evaluate("vertical == false", scope, &result) && !result);
     CHECK(evaluator.evaluate("vertical == true", scope, &result) && result);
-    CHECK(evaluator.evaluate("font_size > 12", scope, &result) == false); // 未支持的语法：保守返回 true
-    CHECK(result);
     CHECK(evaluator.evaluate("speaker == \"hikari\"", scope, &result) && result);
     CHECK(evaluator.evaluate("speaker == \"other\"", scope, &result) && !result);
 
-    // 未知字段：无法求值但保守为真
-    CHECK(!evaluator.evaluate("missing == 1", scope, &result));
+    // A-03 完整化：大小比较、算术、布尔、括号、内置函数现已支持。
+    CHECK(evaluator.evaluate("font_size > 12", scope, &result) && result);   // 24 > 12
+    CHECK(evaluator.evaluate("font_size < 12", scope, &result) && !result);  // 24 < 12
+    CHECK(evaluator.evaluate("font_size >= 24", scope, &result) && result);  // 边界
+    CHECK(evaluator.evaluate("font_size + 6 == 30", scope, &result) && result); // 算术
+    CHECK(evaluator.evaluate("vertical && font_size > 12", scope, &result) && result); // 布尔与
+    CHECK(evaluator.evaluate("!vertical", scope, &result) && !result);       // 逻辑非
+    CHECK(evaluator.evaluate("(font_size - 4) * 2 == 40", scope, &result) && result); // 括号
+    CHECK(evaluator.evaluate("max(font_size, 100) == 100", scope, &result) && result); // 内置函数
+
+    // 未知字段：缺失变量参与比较，按"不相等"求值成功（不再是含糊的保守真）
+    CHECK(evaluator.evaluate("missing == 1", scope, &result) && !result);
+
+    // 真正无法求值（语法错误）仍保守为真
+    CHECK(!evaluator.evaluate("font_size >=", scope, &result)); // 缺右操作数
     CHECK(result);
 }
 

@@ -104,6 +104,174 @@ void test_advance_to_choice() {
     CHECK(runner.variables().at("affection") == "1");
 }
 
+// A-04 跨场景跳转 + 子图 Call/Return：Jump 到 "scene://<场景>/<节点>" 压入返回栈，
+// 子图里的 End 弹栈 Return 回到调用点的下一条指令；栈空时 End 才真正结束。
+void test_cross_scene_call_return() {
+    // 手工构造两场景工程：
+    //   main: entry -> n_main(含 Say + Jump scene://sub/n_sub + Say 回到后的收尾)
+    //   sub : entry -> n_sub(含 Say + End)
+    gal::ir::Project project;
+    project.name = "跨场景测试";
+    project.entry_scene = "main";
+
+    gal::ir::Scene main_scene;
+    main_scene.id = "main";
+    main_scene.entry_node = "n_main";
+    {
+        gal::ir::Node n;
+        n.id = "n_main";
+        n.title = "主场景入口";
+        gal::ir::Action say;
+        say.type = gal::ir::ActionType::Say;
+        say.speaker = "主";
+        say.text = "主场景第一句";
+        n.actions.push_back(say);
+
+        gal::ir::Action jump;
+        jump.type = gal::ir::ActionType::Jump;
+        jump.target_node = "scene://sub/n_sub"; // 跨场景 Call
+        n.actions.push_back(jump);
+
+        gal::ir::Action after;
+        after.type = gal::ir::ActionType::Say;
+        after.speaker = "主";
+        after.text = "回到主场景";
+        n.actions.push_back(after); // Return 应落在这条
+
+        main_scene.nodes.push_back(n);
+    }
+
+    gal::ir::Scene sub_scene;
+    sub_scene.id = "sub";
+    sub_scene.entry_node = "n_sub";
+    {
+        gal::ir::Node n;
+        n.id = "n_sub";
+        n.title = "子图入口";
+        gal::ir::Action say;
+        say.type = gal::ir::ActionType::Say;
+        say.speaker = "子";
+        say.text = "子图独有内容";
+        n.actions.push_back(say);
+
+        gal::ir::Action end;
+        end.type = gal::ir::ActionType::End; // 弹栈 Return 回主场景
+        n.actions.push_back(end);
+
+        sub_scene.nodes.push_back(n);
+    }
+
+    project.scenes.push_back(main_scene);
+    project.scenes.push_back(sub_scene);
+
+    gal::game::StoryRunner runner(project);
+    CHECK(runner.start());
+    CHECK(runner.scene_id() == "main");
+    CHECK(runner.node_id() == "n_main");
+    CHECK(runner.state().text == "主场景第一句");
+
+    // 越过第一句 -> 执行 Jump（跨场景 Call），应落到子图并压栈
+    runner.advance();
+    CHECK(runner.scene_id() == "sub");
+    CHECK(runner.node_id() == "n_sub");
+    CHECK(runner.call_stack_depth() == 1); // 压入了返回点
+    CHECK(runner.state().text == "子图独有内容");
+
+    // 越过子图对白 -> 执行 End，弹栈 Return 回主场景 Jump 的下一条
+    runner.advance();
+    CHECK(runner.scene_id() == "main");
+    CHECK(runner.node_id() == "n_main");
+    CHECK(runner.call_stack_depth() == 0); // 已弹栈
+    CHECK(runner.state().text == "回到主场景");
+    CHECK(!runner.state().finished);
+
+    // 再 advance 越过收尾句 -> 指令耗尽，真正结束
+    runner.advance();
+    CHECK(runner.state().finished);
+}
+
+// A-05 变量作用域：temp_ 前缀变量进临时表（不进存档、可被子图读取），
+// 其余进 global（进存档）。表达式两种变量都能读到。
+void test_variable_scope() {
+    gal::ir::Project project;
+    project.name = "作用域测试";
+    project.entry_scene = "main";
+    project.initial_variables["global_var"] = "10";
+
+    gal::ir::Scene scene;
+    scene.id = "main";
+    scene.entry_node = "n1";
+    {
+        gal::ir::Node n;
+        n.id = "n1";
+        n.title = "作用域入口";
+
+        // 设一个 temp 变量和一个 global 变量
+        gal::ir::Action set_temp;
+        set_temp.type = gal::ir::ActionType::SetVariable;
+        set_temp.variable_name = "temp_counter";
+        set_temp.variable_value = "5";
+        n.actions.push_back(set_temp);
+
+        gal::ir::Action set_global;
+        set_global.type = gal::ir::ActionType::SetVariable;
+        set_global.variable_name = "global_flag";
+        set_global.variable_value = "true";
+        n.actions.push_back(set_global);
+
+        // 条件：temp_counter + global_var == 15（验证表达式能同时读到两种变量）
+        gal::ir::Action cond;
+        cond.type = gal::ir::ActionType::Condition;
+        cond.expression = "temp_counter + global_var == 15";
+        cond.true_node = "n_yes";
+        cond.false_node = "n_no";
+        n.actions.push_back(cond);
+
+        scene.nodes.push_back(n);
+    }
+
+    // n_yes / n_no：各放一句可识别的对白
+    gal::ir::Node yes;
+    yes.id = "n_yes";
+    yes.title = "条件成立";
+    {
+        gal::ir::Action say;
+        say.type = gal::ir::ActionType::Say;
+        say.speaker = "系统";
+        say.text = "条件成立分支";
+        yes.actions.push_back(say);
+    }
+    scene.nodes.push_back(yes);
+
+    gal::ir::Node no;
+    no.id = "n_no";
+    no.title = "条件不成立";
+    {
+        gal::ir::Action say;
+        say.type = gal::ir::ActionType::Say;
+        say.speaker = "系统";
+        say.text = "条件不成立分支";
+        no.actions.push_back(say);
+    }
+    scene.nodes.push_back(no);
+
+    project.scenes.push_back(scene);
+
+    gal::game::StoryRunner runner(project);
+    CHECK(runner.start());
+    // start() 停在 n1 的第一条 Say？n1 无 Say，指令会一路执行到 Condition 跳转。
+    // temp_/global 变量已设置，Condition 表达式 temp_counter + global_var == 15 成立 -> n_yes。
+    CHECK(runner.node_id() == "n_yes");
+    CHECK(runner.state().text == "条件成立分支");
+
+    // 变量归位：temp_counter 进 temp 表（不进存档），global_var/global_flag 进 global
+    CHECK(runner.temp_variables().at("temp_counter") == "5");
+    CHECK(runner.variables().at("global_var") == "10");   // 初始 global
+    CHECK(runner.variables().at("global_flag") == "true"); // 运行中设的 global
+    // temp 变量绝不出现在存档用的 global 表里
+    CHECK(runner.variables().count("temp_counter") == 0);
+}
+
 void test_choice_branch_and_condition() {
     const gal::ir::Project project = gal::ir::make_sample_project();
 
@@ -2861,6 +3029,8 @@ int main() {
     test_move_nodes_command_atomic_undo();
     test_runner_basic();
     test_advance_to_choice();
+    test_cross_scene_call_return();
+    test_variable_scope();
     test_choice_branch_and_condition();
     test_multi_ending_template_paths();
     test_gallery_save_template_paths();

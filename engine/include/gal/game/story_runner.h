@@ -13,9 +13,12 @@
 #include <string>
 #include <vector>
 
+#include "gal/editor/ui/expression.h"
 #include "gal/ir/ir_document.h"
 
 namespace gal::game {
+
+namespace expr = gal::editor::ui; // 表达式求值作用域/求值器（A-03/A-05 共用）
 
 class GalleryStore;
 
@@ -58,7 +61,12 @@ public:
     bool start();
 
     const StageState& state() const;
+    // global 变量（进存档）。temp_ 前缀变量不在这里，用 temp_variables() 看。
     const std::map<std::string, std::string>& variables() const;
+    // A-05 临时变量（temp_ 前缀，本次运行有效、不进存档）只读视图。
+    const std::map<std::string, std::string>& temp_variables() const;
+    // A-04 子图调用栈深度（跨场景 Call 压栈，End 弹栈 Return）。
+    std::size_t call_stack_depth() const { return call_stack_.size(); }
 
     // waiting_for_advance 时先清掉对白再从当前 Say 的下一跳继续；
     // 非等待态则从当前 action_index 强制推进（Choice 等待期除外）。
@@ -100,12 +108,30 @@ public:
     static constexpr std::size_t kMaxBacklog = 500;
 
 private:
-    bool jump_to(const std::string& target_node);
-    bool locate_node(const std::string& node_id);
+    // 跨场景跳转 / 子图调用（A-04）+ 变量作用域（A-05）的内部支撑。
+    struct CallFrame {
+        std::string scene_id;
+        std::string node_id;
+        std::size_t action_index = 0;
+    };
+    bool jump_to(const std::string& target);
+    bool locate_node(const std::string& scene_id, const std::string& node_id);
     void mark_missing(const std::string& node_id);
     void run_until_stop();
     bool evaluate_condition(const std::string& expression, bool* out) const;
+    // A-05：把 global + temp_ 变量按字符串形态推断类型后注入表达式作用域（temp 优先）。
+    void build_expression_scope(expr::ExpressionScope* scope) const;
+    // 单个变量注入作用域：true/false -> bool，可解析数字 -> number，否则 -> string。
+    static void inject_variable(const std::string& name, const std::string& value,
+                                expr::ExpressionScope* scope);
     void push_backlog(const std::string& speaker, const std::string& text);
+    // 解析 "scene://<场景>/<节点>" -> (场景, 节点)；非跨场景形态返回 false 并把 target 原样作为节点。
+    static bool parse_scene_target(const std::string& target, std::string* scene_id, std::string* node_id);
+
+    // A-05 变量作用域解析/赋值：temp_ 前缀走 temp 表（优先），否则走 global。
+    const std::string* resolve_variable(const std::string& name) const;
+    void set_variable(const std::string& name, const std::string& value);
+    static constexpr const char* kTempPrefix = "temp_";
 
     const ir::Project& project_;
 
@@ -113,11 +139,19 @@ private:
     std::string node_id_;
     std::size_t action_index_ = 0;
 
+    // A-05 变量作用域：global 持久化（进存档），temp_ 前缀变量只在本次运行有效。
+    // temp 优先于 global 解析；新一次运行（start/restore）时清空 temp，
+    // 跨场景 Call 期间保留（让子图能读到父图传入的 temp 实参）。
+    std::map<std::string, std::string> temp_variables_; // temp_ 前缀：不进存档
+
+    // A-04 子图调用返回栈：跨场景跳转（Call）时压入返回点，场景内 End 时弹栈 Return。
+    std::vector<CallFrame> call_stack_;
+
     const ir::Node* current_node_ = nullptr;
     ir::Node missing_node_;             // 跳转失败时的诊断占位节点
 
     StageState state_;
-    std::map<std::string, std::string> variables_;
+    std::map<std::string, std::string> variables_;   // global：进存档
     std::vector<AudioCommand> audio_commands_;
     std::vector<BacklogEntry> backlog_;
 

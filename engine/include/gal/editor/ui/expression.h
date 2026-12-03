@@ -35,12 +35,23 @@ public:
     virtual bool evaluate(std::string_view expression, const ExpressionScope& scope, bool* out) const = 0;
 };
 
-// 轻量求值器：支持 true / false、裸标识符真值判断，以及 ident == / != literal 比较。
-// TODO(A-03): 当前只支持比较与真值判断；算术、布尔、括号、内置函数与类型诊断待补。
-// 补齐时替换本实现的 evaluate()，接口不变，调用方无需改动。
+// 解析/求值诊断：出错位置 + 消息。供校验面板定位「看起来对但不生效」的条件。
+struct ExpressionError {
+    std::size_t position = 0;
+    std::string message;
+};
+
+// 完整求值器（A-03）：算术（+ - * / %）、布尔（&& || !）、比较（== != > >= < <=）、
+// 括号、优先级、数字/字符串/布尔字面量、标识符变量、内置函数（min/max/abs）、类型诊断。
+// 取代旧的两套实现（本文件旧 SimpleEvaluator 的 ==/!=，以及 story_runner 里内联的
+// >=/<=/>/<）——现在是唯一一套、且能力完整。
 class SimpleEvaluator : public ExpressionEvaluator {
 public:
     bool evaluate(std::string_view expression, const ExpressionScope& scope, bool* out) const override;
+
+    // 带诊断的求值：失败时填 error（位置 + 消息），成功时 value 为结果。
+    bool evaluate_value(std::string_view expression, const ExpressionScope& scope,
+                        ExpressionValue* value, ExpressionError* error) const;
 };
 
 } // namespace gal::editor::ui

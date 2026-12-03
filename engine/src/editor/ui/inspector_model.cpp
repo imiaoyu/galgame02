@@ -47,27 +47,41 @@ InspectorModelBuilder::InspectorModelBuilder(const gal::ir::MetaRegistry& meta,
 
 std::string InspectorModelBuilder::resolve_drawer(const gal::ir::FieldMeta& field) {
     if (!field.custom_editor.empty()) return field.custom_editor;
-    switch (field.type.kind) {
-        case gal::ir::FieldType::Bool: return "bool";
-        case gal::ir::FieldType::Int: return "int";
-        case gal::ir::FieldType::Float: return "float";
-        case gal::ir::FieldType::String: return field.multiline ? "text_multiline" : "text";
-        case gal::ir::FieldType::Enum: return "enum";
-        case gal::ir::FieldType::Vec2: return "vec2";
-        case gal::ir::FieldType::Vec3: return "vec3";
-        case gal::ir::FieldType::Vec4: return "vec4";
-        case gal::ir::FieldType::Color: return "color";
-        case gal::ir::FieldType::AssetRef: return "asset_ref";
-        case gal::ir::FieldType::NodeRef: return "node_ref";
-        case gal::ir::FieldType::LocalizedText: return "localized_text";
-        case gal::ir::FieldType::Array: return "array";
-        case gal::ir::FieldType::Map: return "map";
-        case gal::ir::FieldType::StructRef: return "struct";
-        case gal::ir::FieldType::Curve: return "curve";
-        case gal::ir::FieldType::Expression: return "expression";
-        case gal::ir::FieldType::ResourcePath: return "resource_path";
+
+    // B-03 drawer 注册表：FieldType -> drawer 名的表驱动映射，取代手写 switch。
+    // 新增字段类型只需在表里加一行（或注册自定义 drawer），不必改控制流。
+    // String 特例（multiline -> text_multiline）在表外单独处理，因为它依赖字段标志而非类型本身。
+    struct DrawerEntry {
+        gal::ir::FieldType type;
+        const char* drawer;
+    };
+    static constexpr DrawerEntry kDrawerTable[] = {
+        {gal::ir::FieldType::Bool, "bool"},
+        {gal::ir::FieldType::Int, "int"},
+        {gal::ir::FieldType::Float, "float"},
+        {gal::ir::FieldType::Enum, "enum"},
+        {gal::ir::FieldType::Vec2, "vec2"},
+        {gal::ir::FieldType::Vec3, "vec3"},
+        {gal::ir::FieldType::Vec4, "vec4"},
+        {gal::ir::FieldType::Color, "color"},
+        {gal::ir::FieldType::AssetRef, "asset_ref"},
+        {gal::ir::FieldType::NodeRef, "node_ref"},
+        {gal::ir::FieldType::LocalizedText, "localized_text"},
+        {gal::ir::FieldType::Array, "array"},
+        {gal::ir::FieldType::Map, "map"},
+        {gal::ir::FieldType::StructRef, "struct"},
+        {gal::ir::FieldType::Curve, "curve"},
+        {gal::ir::FieldType::Expression, "expression"},
+        {gal::ir::FieldType::ResourcePath, "resource_path"},
+    };
+
+    if (field.type.kind == gal::ir::FieldType::String) {
+        return field.multiline ? "text_multiline" : "text";
     }
-    return "text";
+    for (const DrawerEntry& entry : kDrawerTable) {
+        if (entry.type == field.type.kind) return entry.drawer;
+    }
+    return "text"; // 未知类型兜底
 }
 
 InspectorModel InspectorModelBuilder::build(const std::vector<ComponentView>& objects,

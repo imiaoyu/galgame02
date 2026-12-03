@@ -5,6 +5,7 @@
 #include "gal/util/string_util.h"
 
 #include <cctype>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -28,25 +29,15 @@ std::string to_lower_ascii(std::string text) {
     return text;
 }
 
-struct OperatorMatch {
-    std::size_t pos = std::string::npos;
-    std::string text;
-};
-
-// 从左到右扫描，双字符比较符优先，避免把 ">=" 误判成 ">"。
-OperatorMatch find_operator(const std::string& expression) {
-    for (std::size_t i = 0; i < expression.size(); ++i) {
-        const char c = expression[i];
-        if (c != '>' && c != '<' && c != '!' && c != '=') continue;
-        if (i + 1 < expression.size()) {
-            const std::string two = expression.substr(i, 2);
-            if (two == ">=" || two == "<=" || two == "!=" || two == "==") {
-                return OperatorMatch{i, two};
-            }
-        }
-        if (c == '>' || c == '<') return OperatorMatch{i, std::string(1, c)};
+// 判断表达式是否为「裸标识符」（无运算符、无括号的单一变量名）。
+// 用于 Condition 容错：作者引用了一个不存在的变量时保守取真，而不是当 false 静默失效。
+bool is_bare_identifier(const std::string& text) {
+    if (text.empty()) return false;
+    if (!std::isalpha(static_cast<unsigned char>(text[0])) && text[0] != '_') return false;
+    for (char c : text) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;
     }
-    return OperatorMatch{};
+    return true;
 }
 
 } // namespace
@@ -55,6 +46,8 @@ StoryRunner::StoryRunner(const ir::Project& project) : project_(project) {}
 
 bool StoryRunner::start() {
     variables_ = project_.initial_variables;
+    temp_variables_.clear(); // A-05：新一次运行，临时变量清空
+    call_stack_.clear();     // A-04：清空调用栈
     state_ = StageState{};
     audio_commands_.clear();
     backlog_.clear();
@@ -67,7 +60,7 @@ bool StoryRunner::start() {
         mark_missing("");
         return false;
     }
-    if (!locate_node(scene->entry_node)) return false;
+    if (!locate_node(scene_id_, scene->entry_node)) return false;
 
     run_until_stop();
     return true;
@@ -79,6 +72,27 @@ const StageState& StoryRunner::state() const {
 
 const std::map<std::string, std::string>& StoryRunner::variables() const {
     return variables_;
+}
+
+const std::map<std::string, std::string>& StoryRunner::temp_variables() const {
+    return temp_variables_;
+}
+
+const std::string* StoryRunner::resolve_variable(const std::string& name) const {
+    // temp 优先于 global：同名时临时变量遮蔽全局。
+    const auto temp = temp_variables_.find(name);
+    if (temp != temp_variables_.end()) return &temp->second;
+    const auto global = variables_.find(name);
+    if (global != variables_.end()) return &global->second;
+    return nullptr;
+}
+
+void StoryRunner::set_variable(const std::string& name, const std::string& value) {
+    if (name.rfind(kTempPrefix, 0) == 0) {
+        temp_variables_[name] = value; // temp_ 前缀：本次运行有效，不进存档
+    } else {
+        variables_[name] = value;      // 其余：global，进存档
+    }
 }
 
 void StoryRunner::advance() {
@@ -121,6 +135,8 @@ bool StoryRunner::restore(const std::string& scene_id, const std::string& node_i
                           std::size_t action_index,
                           const std::map<std::string, std::string>& variables) {
     variables_ = variables;
+    temp_variables_.clear(); // A-05：读档恢复的是 global，临时变量清空
+    call_stack_.clear();     // A-04：读档恢复到具体节点，调用栈不持久化，清空
     state_ = StageState{};
     audio_commands_.clear();
     backlog_.clear();
@@ -128,20 +144,11 @@ bool StoryRunner::restore(const std::string& scene_id, const std::string& node_i
     missing_node_ = ir::Node{};
     scene_id_ = scene_id;
 
-    const ir::Scene* scene = project_.find_scene(scene_id_);
-    if (scene == nullptr) {
-        mark_missing(node_id);
-        return false;
-    }
-    const ir::Node* node = scene->find_node(node_id);
-    if (node == nullptr) {
-        mark_missing(node_id);
-        return false;
-    }
+    if (!locate_node(scene_id, node_id)) return false;
 
-    node_id_ = node_id;
-    action_index_ = action_index < node->actions.size() ? action_index : node->actions.size();
-    current_node_ = node;
+    action_index_ = action_index < current_node_->actions.size()
+                        ? action_index
+                        : current_node_->actions.size();
 
     run_until_stop();
     return true;
@@ -188,16 +195,32 @@ void StoryRunner::push_backlog(const std::string& speaker, const std::string& te
     }
 }
 
-bool StoryRunner::jump_to(const std::string& target_node) {
+// 跳转：target 可以是
+//   - 普通节点 id：当前场景内跳转。
+//   - "scene://<场景id>/<节点id>"：跨场景跳转（子图调用）。压入返回栈，场景内的 End
+//     弹栈 Return 回到调用点；栈空时 End 才是真正结束。
+bool StoryRunner::jump_to(const std::string& target) {
     state_.pending_choices.clear();
     state_.waiting_for_advance = false;
     state_.text.clear();
     state_.speaker.clear();
-    return locate_node(target_node);
+
+    std::string target_scene, target_node;
+    if (parse_scene_target(target, &target_scene, &target_node)) {
+        // 跨场景 Call：记下返回点（当前场景/节点/指令下标），供 End 弹栈 Return。
+        CallFrame frame;
+        frame.scene_id = scene_id_;
+        frame.node_id = node_id_;
+        frame.action_index = action_index_ + 1; // 返回到触发跳转那条指令的下一条
+        call_stack_.push_back(std::move(frame));
+        return locate_node(target_scene, target_node);
+    }
+
+    return locate_node(scene_id_, target);
 }
 
-bool StoryRunner::locate_node(const std::string& node_id) {
-    const ir::Scene* scene = project_.find_scene(scene_id_);
+bool StoryRunner::locate_node(const std::string& scene_id, const std::string& node_id) {
+    const ir::Scene* scene = project_.find_scene(scene_id);
     if (scene == nullptr) {
         mark_missing(node_id);
         return false;
@@ -207,6 +230,7 @@ bool StoryRunner::locate_node(const std::string& node_id) {
         mark_missing(node_id);
         return false;
     }
+    scene_id_ = scene_id;
     node_id_ = node_id;
     action_index_ = 0;
     current_node_ = node;
@@ -229,7 +253,7 @@ void StoryRunner::mark_missing(const std::string& node_id) {
 
 bool StoryRunner::evaluate_condition(const std::string& expression, bool* out) const {
     if (out == nullptr) return false;
-    *out = true; // 与 SimpleEvaluator 一致：求值失败时取保守值
+    *out = true; // 求值失败时取保守值（与旧口径一致）
 
     const std::string text = trim(expression);
     if (text.empty() || text == "true") return true;
@@ -238,67 +262,66 @@ bool StoryRunner::evaluate_condition(const std::string& expression, bool* out) c
         return true;
     }
 
-    // 变量按字符串形态推断类型后注入共享作用域。
+    // 变量按字符串形态推断类型后注入共享作用域（global + temp_，temp 优先）。
     expr::ExpressionScope scope;
-    for (const auto& entry : variables_) {
-        const std::string& value = entry.second;
-        if (value == "true") {
-            scope.set_bool(entry.first, true);
-        } else if (value == "false") {
-            scope.set_bool(entry.first, false);
-        } else {
-            double number = 0.0;
-            if (parse_number(value, &number)) {
-                scope.set_number(entry.first, number);
-            } else {
-                scope.set_string(entry.first, value);
-            }
-        }
-    }
+    build_expression_scope(&scope);
     expr::SimpleEvaluator simple;
 
-    const OperatorMatch op = find_operator(text);
-    if (op.pos == std::string::npos) {
-        // true/false、裸标识符真值判断：直接复用 SimpleEvaluator。
-        if (!simple.evaluate(text, scope, out)) *out = true;
-        return true;
+    // 容错保真：表达式引用的主变量若不存在，保守取真（作者拼错变量名时分支不静默失效）。
+    // 用 resolve_variable 同时覆盖 global 与 temp_。
+    {
+        const bool bare_missing = is_bare_identifier(text) && resolve_variable(text) == nullptr;
+        if (bare_missing) return true; // 裸变量不存在：保守取真
     }
 
-    const std::string left = trim(text.substr(0, op.pos));
-    const std::string right = trim(text.substr(op.pos + op.text.size()));
-    if (scope.get(left) == nullptr) return true; // 变量不存在：保守取真
-
-    if (op.text == "==" || op.text == "!=") {
-        // 相等/不等：复用 SimpleEvaluator（含带引号字符串、true/false、数字字面量）。
-        const std::string probe = left + " " + op.text + " " + right;
-        if (!simple.evaluate(probe, scope, out)) *out = true;
-        return true;
-    }
-
-    // SimpleEvaluator 不支持 >= <= > <：这里做受限的安全比较。
-    // 形态固定为「变量名 比较符 字面量」；两边能转成数字就按数字比，否则按字符串比。
-    const auto var_it = variables_.find(left);
-    if (var_it == variables_.end()) return true;
-    const std::string lhs_text = trim(var_it->second);
-    const std::string rhs_text = unquote(right);
-
-    double lhs_number = 0.0;
-    double rhs_number = 0.0;
-    const bool numeric = parse_number(lhs_text, &lhs_number) && parse_number(rhs_text, &rhs_number);
-    int cmp = 0;
-    if (numeric) {
-        cmp = (lhs_number > rhs_number) - (lhs_number < rhs_number);
-    } else {
-        const int raw = lhs_text.compare(rhs_text);
-        cmp = (raw > 0) - (raw < 0);
-    }
-
-    if (op.text == ">=") *out = cmp >= 0;
-    else if (op.text == "<=") *out = cmp <= 0;
-    else if (op.text == ">") *out = cmp > 0;
-    else if (op.text == "<") *out = cmp < 0;
-    else *out = true;
+    // 统一走 A-03 完整求值器（算术/布尔/括号/比较/内置函数），替换旧的两套不完整实现。
+    if (!simple.evaluate(text, scope, out)) *out = true;
     return true;
+}
+
+void StoryRunner::build_expression_scope(expr::ExpressionScope* scope) const {
+    if (scope == nullptr) return;
+    // 先注入 global，再注入 temp_（同名时后者覆盖前者，实现 temp 优先遮蔽）。
+    for (const auto& entry : variables_) {
+        inject_variable(entry.first, entry.second, scope);
+    }
+    for (const auto& entry : temp_variables_) {
+        inject_variable(entry.first, entry.second, scope);
+    }
+}
+
+void StoryRunner::inject_variable(const std::string& name, const std::string& value,
+                                  expr::ExpressionScope* scope) {
+    if (scope == nullptr) return;
+    // 变量在 IR 里统一按字符串存储，这里按字面形态推断类型：
+    // "true"/"false" -> bool，可解析成数字 -> number，其余 -> string。
+    if (value == "true") {
+        scope->set_bool(name, true);
+    } else if (value == "false") {
+        scope->set_bool(name, false);
+    } else {
+        double number = 0.0;
+        if (parse_number(value, &number)) {
+            scope->set_number(name, number);
+        } else {
+            scope->set_string(name, value);
+        }
+    }
+}
+
+bool StoryRunner::parse_scene_target(const std::string& target, std::string* scene_id,
+                                     std::string* node_id) {
+    if (scene_id == nullptr || node_id == nullptr) return false;
+    // 形态："scene://<场景id>/<节点id>"。非此形态（普通节点 id）返回 false。
+    constexpr const char* kScheme = "scene://";
+    const std::size_t scheme_len = std::strlen(kScheme);
+    if (target.rfind(kScheme, 0) != 0) return false;
+    const std::string rest = target.substr(scheme_len);
+    const std::size_t slash = rest.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+    *scene_id = rest.substr(0, slash);
+    *node_id = rest.substr(slash + 1);
+    return !scene_id->empty() && !node_id->empty();
 }
 
 void StoryRunner::run_until_stop() {
@@ -337,9 +360,21 @@ void StoryRunner::run_until_stop() {
             return; // 停在 Choice，等待 choose()
 
         case ir::ActionType::End:
-            // 到达显式 End:记录该节点为已达成结局(未注入画廊时无副作用)。
+            // 到达显式 End:先记录该节点为已达成结局(未注入画廊时无副作用)。
             if (gallery_ != nullptr) {
                 gallery_->mark_ending(scene_id_, node_id_);
+            }
+            // A-04 子图 Return：若处于跨场景 Call 之中，弹栈回到调用点继续，
+            // 而不是结束整段剧情。栈空才是真正的剧情结束。
+            if (!call_stack_.empty()) {
+                const CallFrame frame = call_stack_.back();
+                call_stack_.pop_back();
+                if (locate_node(frame.scene_id, frame.node_id)) {
+                    action_index_ = frame.action_index;
+                    run_until_stop();
+                    return;
+                }
+                // 返回点失效（调用方场景/节点被删）：退化为结束。
             }
             state_.finished = true;
             state_.pending_choices.clear();
@@ -360,8 +395,9 @@ void StoryRunner::run_until_stop() {
         }
 
         case ir::ActionType::SetVariable: {
+            // A-05 变量作用域：temp_ 前缀进临时表（不进存档），其余进 global。
             const std::string value = unquote(action.variable_value);
-            variables_[action.variable_name] = value;
+            set_variable(action.variable_name, value);
             ++action_index_;
             break;
         }
