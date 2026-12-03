@@ -37,10 +37,16 @@ public:
     void refresh();
     const gal::ir::ValidationReport& report() const { return report_; }
 
+    // 资源存在性检查的 assets 根目录。由 app 层在 sync_asset_root() 时注入
+    // （跟随工程保存目录，含 walkup 回溯），与 AssetBrowser / ResourceManager 同源。
+    // 不设置时 refresh() 回退到相对 "assets/"，保持既有行为。
+    void set_asset_root(const std::string& root) { asset_root_ = root; }
+
 private:
     gal::ir::Project* project_ = nullptr;
     gal::ir::ValidationReport report_;
     std::function<void(const std::string&, const std::string&)> locate_;
+    std::string asset_root_;
 
     double last_refresh_time_ = -1000.0;
     bool errors_only_ = false;

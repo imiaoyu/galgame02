@@ -49,7 +49,10 @@ void ValidationPanel::refresh() {
         return;
     }
     gal::ir::ValidationOptions options;
-    options.asset_root = "assets/";
+    // 资源存在性检查用 app 层注入的 assets 根（跟随工程保存目录）。为空回退到
+    // 相对 "assets/"，与未注入时的既有行为一致。此前硬编码相对 "assets/"，工程
+    // 保存到自定义目录后会相对 cwd 找资源，找不到就误报"资源文件缺失"。
+    options.asset_root = asset_root_.empty() ? "assets/" : asset_root_;
     options.check_resource_files = true;
     report_ = gal::ir::validate_project(*project_, options);
 }

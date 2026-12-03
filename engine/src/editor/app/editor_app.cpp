@@ -1209,6 +1209,9 @@ void EditorApp::sync_asset_root() {
     }
     resources_.set_root(root);
     if (asset_browser_ != nullptr) asset_browser_->set_asset_root(root);
+    // 校验面板的资源存在性检查也要用同一个真实 assets 根，否则工程保存到自定义
+    // 目录后会相对 cwd 找资源，对每个资源误报"资源文件缺失"。
+    if (validation_ != nullptr) validation_->set_asset_root(root);
 }
 
 
