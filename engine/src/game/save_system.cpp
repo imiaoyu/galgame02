@@ -1,6 +1,7 @@
 #include "gal/game/save_system.h"
 
 #include "gal/core/json.h"
+#include "gal/util/path_util.h"
 
 #include <algorithm>
 #include <chrono>
@@ -100,15 +101,11 @@ bool SaveSystem::save(const SaveSlot& slot, std::string* error) const {
     root.set("speaker", Json::string(slot.speaker));
 
     const std::string path = slot_path(directory_, slot.slot);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        set_error(error, "无法写入存档文件: " + path);
-        return false;
-    }
     const std::string text = gal::core::json_dump(root);
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!out) {
-        set_error(error, "写入存档文件失败: " + path);
+    // 中文路径：走 write_file_utf8（Windows 用 CreateFileW 宽字符），窄字符 ofstream 按 ACP 解释会失败。
+    std::vector<unsigned char> bytes(text.begin(), text.end());
+    if (!gal::util::write_file_utf8(path, bytes)) {
+        set_error(error, "无法写入存档文件: " + path);
         return false;
     }
     return true;
@@ -132,14 +129,13 @@ bool SaveSystem::load(int slot_id, SaveSlot* out, std::string* error) const {
         return false;
     }
 
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    // 中文路径：走 read_file_bytes_wide（Windows 用 CreateFileW 宽字符），窄字符 ifstream 按 ACP 解释会失败。
+    std::vector<unsigned char> bytes;
+    if (!gal::util::read_file_bytes_wide(path, &bytes)) {
         set_error(error, "无法读取存档文件: " + path);
         return false;
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string text = ss.str();
+    const std::string text(bytes.begin(), bytes.end());
 
     Json root;
     if (!gal::core::JsonParser::parse(text, &root, error)) {
