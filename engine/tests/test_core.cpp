@@ -528,6 +528,16 @@ void test_expression() {
     // 真正无法求值（语法错误）仍保守为真
     CHECK(!evaluator.evaluate("font_size >=", scope, &result)); // 缺右操作数
     CHECK(result);
+
+    // 深度守卫：超过 kMaxParseDepth 的深嵌套表达式应报"嵌套过深"并失败，
+    // 而不是无限递归栈溢出打崩程序（表达式来自不可信的工程 JSON）。
+    {
+        const std::string deep = std::string(500, '(') + "true" + std::string(500, ')');
+        CHECK(!evaluator.evaluate(deep, scope, &result)); // 超深：求值失败
+        CHECK(result);                                    // 失败时保守为真
+        // 浅嵌套（正常范围）仍正常求值
+        CHECK(evaluator.evaluate("((true))", scope, &result) && result);
+    }
 }
 
 void test_inspector_model() {

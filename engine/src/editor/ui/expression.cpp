@@ -133,6 +133,10 @@ bool tokenize(std::string_view expr, std::vector<Token>& tokens, ExpressionError
 // 递归下降解析器（含优先级）。
 // ---------------------------------------------------------------------------
 
+// 表达式递归解析的最大深度。表达式来自工程 JSON（不可信输入），超限即报错
+// 而非 recurse to crash（栈溢出）。正常手写条件远达不到这个深度。
+constexpr int kMaxParseDepth = 100;
+
 // 二元运算符优先级，数值越大绑定越紧：|| < && < 比较 < 加减 < 乘除取模。
 int binary_precedence(const std::string& op) {
     if (op == "||") return 1;
@@ -179,6 +183,17 @@ private:
     }
 
     bool parse_expression(int min_precedence, Node* out) {
+        // 深度守卫：表达式来自工程 JSON（不可信输入），无限深嵌套（!!!!... /
+        // ((((...）会栈溢出打崩程序。超过上限即报错，而非 recurse to crash。
+        if (depth_ >= kMaxParseDepth) {
+            return fail(peek().pos, "表达式嵌套过深");
+        }
+        ++depth_;
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } guard{depth_};
+
         if (!parse_unary(out)) return false;
         for (;;) {
             const Token& tok = peek();
@@ -200,6 +215,15 @@ private:
     }
 
     bool parse_unary(Node* out) {
+        if (depth_ >= kMaxParseDepth) {
+            return fail(peek().pos, "表达式嵌套过深");
+        }
+        ++depth_;
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } guard{depth_};
+
         const Token& tok = peek();
         if (tok.type == TokType::Op && (tok.text == "-" || tok.text == "!")) {
             advance();
@@ -283,6 +307,7 @@ private:
     std::vector<Token> tokens_;
     std::size_t index_ = 0;
     ExpressionError* error_;
+    int depth_ = 0; // 递归深度（parse_expression/parse_unary 共用），防恶意深嵌套栈溢出
 };
 
 // ---------------------------------------------------------------------------
