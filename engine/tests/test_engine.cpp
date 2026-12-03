@@ -1603,6 +1603,33 @@ void test_gallery_store() {
     }
 }
 
+// 画廊存档的中文路径往返：GalleryStore::persist/load 走 std::filesystem::u8path
+// 构造 fstream（MSVC 的 path 重载内部是宽字符），与 SaveSystem 此前的窄字符
+// ofstream(path) 不是同一条链路。本用例实证确认中文目录下 CG/结局记录能正确
+// 落盘再读回——若 u8path 链路被误改成窄 string，这里会读回空集而失败。
+void test_gallery_store_chinese_path() {
+    const std::string dir = "测试画廊目录";
+    const std::string path = dir + "/画廊记录.json";
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::u8path(dir), ec);
+
+    gal::game::GalleryStore gallery;
+    gallery.unlock_cg("bg_rooftop");
+    gallery.mark_ending("main", "node_05");
+    CHECK(gallery.persist(path));
+
+    gal::game::GalleryStore reloaded;
+    reloaded.load(path);
+    CHECK(reloaded.cg_unlocked("bg_rooftop"));
+    CHECK(reloaded.ending_reached("main", "node_05"));
+    CHECK(reloaded.unlocked_cg_count() == 1);
+    CHECK(reloaded.ending_count() == 1);
+    CHECK(reloaded.unlocked_cgs() == gallery.unlocked_cgs());
+    CHECK(reloaded.endings() == gallery.endings());
+
+    std::filesystem::remove_all(std::filesystem::u8path(dir), ec);
+}
+
 void test_settings_window_fields_and_resolution() {
     // 新字段（fullscreen / window_width / window_height）的 JSON 往返。
     gal::game::GameSettings settings;
@@ -2786,6 +2813,7 @@ int main() {
     test_settings_display_and_language();
     test_character_commands_bounds_and_merge();
     test_gallery_store();
+    test_gallery_store_chinese_path();
     test_save_migration();
     test_hud_config();
     test_scene_entry_command_undo();
