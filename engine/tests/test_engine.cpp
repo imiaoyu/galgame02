@@ -11,6 +11,7 @@
 #include "gal/editor/ui/expression.h"
 #include "gal/editor/ui/inspector_model.h"
 #include "gal/editor/ui_imgui/node_link_edit.h"
+#include "gal/editor/ui_imgui/node_graph_panel.h"
 #include "gal/game/game_settings.h"
 #include "gal/game/audio_bus.h"
 #include "gal/game/gallery_store.h"
@@ -2197,6 +2198,35 @@ void test_marquee_hit() {
     CHECK(!marquee_rect_hit(10.0f, 10.0f, 60.0f, 60.0f, 70.0f, 30.0f, 70.0f, 30.0f));
 }
 
+// 视口裁剪：节点矩形是否落在画布可视区内（带边距）。大量对话下节点图只画可见节点，
+// 这是帧率不随节点数下降的根本；命中/框选不走它，故裁剪绝不能误判"屏内"为"屏外"。
+void test_viewport_cull() {
+    using gal::editor::ui_imgui::ViewportRect;
+    using gal::editor::ui_imgui::rect_intersects_viewport;
+    // 画布可视区 (0,0)-(800,600)。
+    const ViewportRect vp{0.0f, 0.0f, 800.0f, 600.0f};
+
+    // 屏内 / 压边 / 部分露出：都算可见，必须绘制。
+    CHECK(rect_intersects_viewport(100.0f, 100.0f, 200.0f, 180.0f, vp));  // 完全在屏内
+    CHECK(rect_intersects_viewport(-50.0f, 100.0f, 50.0f, 180.0f, vp));   // 左边半露
+    CHECK(rect_intersects_viewport(780.0f, 100.0f, 880.0f, 180.0f, vp));  // 右边半露（压 max_x）
+    CHECK(rect_intersects_viewport(100.0f, 580.0f, 200.0f, 660.0f, vp));  // 底边半露
+
+    // 屏外但落在边距（默认 1024 世界单位）内：仍算可见——缩放/平移到边缘时半露节点不闪断。
+    CHECK(rect_intersects_viewport(800.0f, 0.0f, 900.0f, 100.0f, vp));    // 刚出右边界，在边距内
+    CHECK(rect_intersects_viewport(0.0f, 600.0f, 100.0f, 700.0f, vp));    // 刚出下边界，在边距内
+
+    // 远超边距：才算屏外，跳过绘制（这正是裁剪要省下的 draw call）。
+    CHECK(!rect_intersects_viewport(5000.0f, 0.0f, 5100.0f, 100.0f, vp));  // 右侧远处
+    CHECK(!rect_intersects_viewport(0.0f, 5000.0f, 100.0f, 5100.0f, vp));  // 下方远处
+    CHECK(!rect_intersects_viewport(-5000.0f, -5000.0f, -4900.0f, -4900.0f, vp)); // 左上远处
+
+    // 自定义边距：margin=0 退化为严格相交（无缓冲），贴住/越过边界仍相交，越过后不可见。
+    CHECK(rect_intersects_viewport(800.0f, 0.0f, 900.0f, 100.0f, vp, 0.0f));  // 左边缘恰好贴住右边界
+    CHECK(rect_intersects_viewport(799.0f, 0.0f, 900.0f, 100.0f, vp, 0.0f));  // 压进右边界
+    CHECK(!rect_intersects_viewport(801.0f, 0.0f, 900.0f, 100.0f, vp, 0.0f)); // 完全越过右边界
+}
+
 // 批量删除引用统计：待删集合之外、仍留在场景里的节点指向这批节点的引用条数。
 // 示例工程的引用图：node_01→node_02、node_02 选项→{node_03,node_04}、
 // node_04 条件→{node_05,node_06}。每个场景块用一份全新副本，避免前一块的改动污染后一块。
@@ -2778,6 +2808,7 @@ int main() {
     test_asset_drawer_thumbnail_fallback();
     test_bgm_crossfade_gain();
     test_marquee_hit();
+    test_viewport_cull();
     test_batch_delete_ref_count();
     test_search_filter();
     test_link_endpoint_retarget();

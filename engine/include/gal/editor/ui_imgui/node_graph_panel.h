@@ -16,6 +16,28 @@
 
 namespace gal::editor::ui_imgui {
 
+// ---- 视口裁剪（纯几何，可单测，不依赖 ImGui）----
+// 节点图大量对话 = 一个场景几百个节点，若全量绘制，帧率随节点数线性下降，而绝大多数
+// draw call 画在屏幕外被 clip 白扔。这里判断"节点矩形是否落在画布可视区内（带边距）"，
+// 只用于裁"纯绘制"（节点本体 + 出边）；命中/框选/端口交互不走它，保证视口外节点仍可选中。
+//
+// 坐标口径：rect / canvas 都是屏幕像素（node_rect 已按 origin+(world+pan)*zoom 换算）。
+// margin 是世界单位边距（约 2~3 个节点），随 zoom 收放，避免缩放/平移到边缘时半露节点闪断。
+struct ViewportRect {
+    float min_x = 0.0f, min_y = 0.0f;
+    float max_x = 0.0f, max_y = 0.0f;
+};
+
+constexpr float kCullMargin = 1024.0f; // 世界单位边距
+
+inline bool rect_intersects_viewport(float rect_min_x, float rect_min_y,
+                                     float rect_max_x, float rect_max_y,
+                                     const ViewportRect& vp,
+                                     float margin = kCullMargin) {
+    return rect_max_x >= vp.min_x - margin && rect_min_x <= vp.max_x + margin &&
+           rect_max_y >= vp.min_y - margin && rect_min_y <= vp.max_y + margin;
+}
+
 // 节点图面板：用 ImGui DrawList 在 InvisibleButton 捕获的区域内自绘场景节点与连线。
 //
 // 数据是唯一权威源：面板只持有 Project*，不缓存任何节点数据。

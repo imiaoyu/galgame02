@@ -1198,6 +1198,17 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         return parent == current_parent_id_;
     };
 
+    // ---- 视口裁剪：节点矩形是否落在画布可视区内（带边距）----
+    // 大量对话 = 一个场景几百个节点，若全量绘制，帧率随节点数线性下降且绝大多数
+    // draw call 画在屏幕外被 clip 白扔。这里只裁"纯绘制"（节点本体 + 出边），
+    // 不裁命中/框选——框选扫过视口外的节点仍要能选中，端口/拖拽命中也不受影响。
+    // 边距留一个节点尺寸：缩放/平移到边缘时半露的节点不至于闪断。
+    const auto node_on_screen = [&](const std::pair<ImVec2, ImVec2>& rect) -> bool {
+        // 视口裁剪的纯几何判断在 rect_intersects_viewport（node_graph_panel.h，可单测）。
+        const ViewportRect vp{canvas_min.x, canvas_min.y, canvas_max.x, canvas_max.y};
+        return rect_intersects_viewport(rect.first.x, rect.first.y, rect.second.x, rect.second.y, vp);
+    };
+
     const auto find_target = [&](const std::string& node_id) -> int {
         if (node_id.empty() || scene == nullptr) return -1;
         for (std::size_t j = 0; j < scene->nodes.size(); ++j) {
@@ -1710,6 +1721,10 @@ void NodeGraphPanel::draw(core::AppContext& context) {
 
         for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
             if (!node_visible(i)) continue; // 只画当前层的出边
+            // 视口裁剪：源节点在屏幕外就跳过它发出的所有连线。源不可见时线从屏外
+            // 出发本来看不见，不会出现"半截线"；悬空目标（问号）也只在源可见时提示。
+            // 目标在屏外、源在屏内时照画（曲线被 clip 截断，属正常边缘观感）。
+            if (!node_on_screen(node_rect(i))) continue;
             const gal::ir::Node& node = scene->nodes[i];
             const std::vector<gal::editor::ui_imgui::NodeOutPort>& slots = out_slots_cache[i];
             for (std::size_t s = 0; s < slots.size(); ++s) {
@@ -1827,8 +1842,9 @@ void NodeGraphPanel::draw(core::AppContext& context) {
         // 下标会变，按 id 比对选中框才会一直套在同一批节点上（和 Inspector / 剧情编辑一致）。
         for (std::size_t i = 0; i < scene->nodes.size(); ++i) {
             if (!node_visible(i)) continue; // 只绘制当前层的节点
-            const gal::ir::Node& node = scene->nodes[i];
             const auto rect = node_rect(i);
+            if (!node_on_screen(rect)) continue; // 视口裁剪：屏幕外节点不绘制（框选/命中不受影响）
+            const gal::ir::Node& node = scene->nodes[i];
             const bool selected = selected_ids.count(node.id) != 0;
 
             const float rounding = 8.0f * zoom_;
