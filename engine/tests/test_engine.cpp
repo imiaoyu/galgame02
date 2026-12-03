@@ -15,6 +15,7 @@
 #include "gal/game/game_settings.h"
 #include "gal/game/audio_bus.h"
 #include "gal/game/gallery_store.h"
+#include "gal/game/read_marks.h"
 #include "gal/game/resource_manager.h"
 #include "gal/game/save_runner.h"
 #include "gal/game/save_system.h"
@@ -26,6 +27,7 @@
 #include "gal/util/path_util.h"
 #include "gal/util/string_util.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -270,6 +272,109 @@ void test_variable_scope() {
     CHECK(runner.variables().at("global_flag") == "true"); // 运行中设的 global
     // temp 变量绝不出现在存档用的 global 表里
     CHECK(runner.variables().count("temp_counter") == 0);
+}
+
+// D-05 性能基线：给「10k 节点图」「工程 JSON 序列化往返」「1000 行文本处理」
+// 建立耗时上限。这不是要卡精确数字（CI 机器快慢不同），而是设一个宽松上限，
+// 一旦某次改动让基线数量级恶化（如 find_node 退化成 O(n²)），这里会失败告警。
+// 计时用 steady_clock；阈值按"正常实现应在几毫秒内"设定，留足余量。
+void test_perf_baseline() {
+    using clock = std::chrono::steady_clock;
+    auto elapsed_ms = [](clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(clock::now() - start).count();
+    };
+
+    // ---- 基线 1：10k 节点图构造 + 查找 + JSON 序列化往返 ----
+    // 这是节点图视口裁剪（B-08）和大场景（大量对话）的性能底线。
+    {
+        gal::ir::Project project;
+        project.name = "perf";
+        project.entry_scene = "s";
+        gal::ir::Scene scene;
+        scene.id = "s";
+        scene.entry_node = "node_00000";
+        constexpr int kNodeCount = 10000;
+        scene.nodes.reserve(kNodeCount);
+        for (int i = 0; i < kNodeCount; ++i) {
+            gal::ir::Node node;
+            char id[32];
+            std::snprintf(id, sizeof(id), "node_%05d", i);
+            node.id = id;
+            node.title = std::string("节点") + id;
+            gal::ir::Action say;
+            say.type = gal::ir::ActionType::Say;
+            say.speaker = "系统";
+            say.text = "性能基线测试对白，包含一些中文内容用于文本处理计时。";
+            node.actions.push_back(say);
+            scene.nodes.push_back(std::move(node));
+        }
+        project.scenes.push_back(std::move(scene));
+
+        // 构造耗时
+        auto t0 = clock::now();
+        {
+            gal::ir::Project copy = project; // 拷贝 10k 节点
+            (void)copy;
+        }
+        const double construct_ms = elapsed_ms(t0);
+
+        // 查找耗时（find_node 应为 O(1)/O(log n)，不能是 O(n) 线性扫描导致退化）
+        const gal::ir::Scene& s = project.scenes.front();
+        t0 = clock::now();
+        int found = 0;
+        for (int i = 0; i < kNodeCount; i += 10) { // 查 1000 次
+            char id[32];
+            std::snprintf(id, sizeof(id), "node_%05d", i);
+            if (s.find_node(id) != nullptr) ++found;
+        }
+        const double find_ms = elapsed_ms(t0);
+        CHECK(found == 1000);
+
+        // JSON 序列化 + 反序列化往返
+        t0 = clock::now();
+        const std::string json = gal::ir::project_to_json(project);
+        const double to_json_ms = elapsed_ms(t0);
+        CHECK(!json.empty());
+
+        t0 = clock::now();
+        gal::ir::Project parsed;
+        std::string error;
+        const bool ok = gal::ir::project_from_json(json, &parsed, &error);
+        const double from_json_ms = elapsed_ms(t0);
+        CHECK(ok);
+        CHECK(parsed.scenes.front().nodes.size() == kNodeCount);
+
+        // 宽松上限：正常实现应在几十毫秒内；退化会到秒级。设 5000ms 余量充足。
+        std::printf("[perf] 10k 节点: 拷贝 %.1fms, 查找1000次 %.1fms, to_json %.1fms, from_json %.1fms\n",
+                    construct_ms, find_ms, to_json_ms, from_json_ms);
+        CHECK(construct_ms < 5000.0);
+        CHECK(find_ms < 2000.0);   // 1000 次查找
+        CHECK(to_json_ms < 5000.0);
+        CHECK(from_json_ms < 5000.0);
+    }
+
+    // ---- 基线 2：1000 行文本处理（trim/哈希/截断，回看与已读标记的高频操作）----
+    {
+        constexpr int kLines = 1000;
+        std::vector<std::string> lines;
+        lines.reserve(kLines);
+        for (int i = 0; i < kLines; ++i) {
+            lines.push_back("  第 " + std::to_string(i) + " 行对白文本，含前后空白与中文。  ");
+        }
+
+        auto t0 = clock::now();
+        std::uint64_t sink = 0;
+        for (const std::string& line : lines) {
+            const std::string trimmed = gal::util::trim(line);
+            sink += trimmed.size();
+            sink += gal::game::ReadMarkStore::hash_of("系统", trimmed);
+        }
+        const double text_ms = elapsed_ms(t0);
+        CHECK(sink > 0); // 防止被优化掉
+
+        std::printf("[perf] 1000 行文本 trim+hash: %.1fms\n", text_ms);
+        CHECK(text_ms < 1000.0); // 1000 行应在毫秒级
+    }
 }
 
 void test_choice_branch_and_condition() {
@@ -3031,6 +3136,7 @@ int main() {
     test_advance_to_choice();
     test_cross_scene_call_return();
     test_variable_scope();
+    test_perf_baseline();
     test_choice_branch_and_condition();
     test_multi_ending_template_paths();
     test_gallery_save_template_paths();
